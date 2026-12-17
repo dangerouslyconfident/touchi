@@ -1,0 +1,102 @@
+# Builds touchi, runs the unit tests, tests the installer it built (install,
+# upgrade, uninstall), and only then publishes a GitHub release with the
+# installer, the portable zip and their checksums. Runs when a version tag is
+# pushed:
+#
+#   git tag v0.2.0
+#   git push origin v0.2.0
+#
+# The tag must match the version in CMakeLists.txt. Running the workflow by hand
+# from the Actions tab builds and tests everything without releasing; the files
+# are attached to the run.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    env:
+      INNO_VERSION: 6.7.3
+      INNO_SHA256: 9c73c3bae7ed48d44112a0f48e66742c00090bdb5bef71d9d3c056c66e97b732
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the tag matches the version
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path CMakeLists.txt -Pattern 'project\(touchi VERSION ([0-9.]+)').Matches[0].Groups[1].Value
+          if ("v$version" -ne $env:GITHUB_REF_NAME) {
+            throw "Tag $env:GITHUB_REF_NAME doesn't match version $version in CMakeLists.txt"
+          }
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          $tag = "is-" + ($env:INNO_VERSION -replace '\.', '_')
+          Invoke-WebRequest "https://github.com/jrsoftware/issrc/releases/download/$tag/innosetup-$env:INNO_VERSION.exe" -OutFile innosetup.exe
+          $hash = (Get-FileHash innosetup.exe -Algorithm SHA256).Hash
+          if ($hash -ne $env:INNO_SHA256) { throw "The Inno Setup download doesn't match its checksum ($hash)" }
+          Start-Process innosetup.exe -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER' -Wait
+          $iscc = "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { throw "ISCC.exe wasn't installed" }
+          Remove-Item innosetup.exe
+          "ISCC=$iscc" >> $env:GITHUB_ENV
+
+      - name: Set up MinGW-w64 (MSYS2 UCRT64)
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+
+      - name: Build, test and package
+        shell: msys2 {0}
+        env:
+          PUBLISHER: ${{ github.repository_owner }}
+          PROJECT_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DISCC_EXECUTABLE="$(cygpath -m "$ISCC")" \
+            -DTOUCHI_PUBLISHER="$PUBLISHER" -DTOUCHI_URL="$PROJECT_URL"
+          cmake --build build
+          ctest --test-dir build --output-on-failure
+          cmake --build build --target dist
+
+      - name: Test the installer
+        shell: pwsh
+        run: ./installer/test-installer.ps1 (Get-ChildItem build/dist/touchi-setup-*.exe).FullName
+
+      - name: Checksums
+        shell: pwsh
+        working-directory: build/dist
+        run: |
+          Get-ChildItem -File | ForEach-Object {
+            "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)"
+          } | Set-Content SHA256SUMS.txt
+          Get-Content SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: touchi-dist
+          path: build/dist/*
+
+      - name: Publish the release
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = $env:GITHUB_REF_NAME.TrimStart('v')
+          $files = (Get-ChildItem build/dist -File).FullName
+          gh release create $env:GITHUB_REF_NAME --generate-notes --title "touchi $version" @files

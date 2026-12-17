@@ -2,7 +2,7 @@
 
 Edge gestures for any Windows laptop with a precision touchpad. Slide a finger along an edge of the touchpad to change the volume or screen brightness, skip through a video, flip between tabs, zoom, or press any keys you like. Premium laptops from Huawei and ASUS do this with their own drivers. touchi brings it to every Windows precision touchpad.
 
-![The Edges page of the settings window, in dark mode](docs/settings-edges.png)
+![Demo: sliding a finger along the right, left and bottom edges of the touchpad changes the volume, the brightness and the position in a video, while the settings window shows the finger on the touchpad and touchi's popup shows each change](docs/demo.gif)
 
 ## What it does
 

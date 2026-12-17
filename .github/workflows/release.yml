@@ -22,6 +22,7 @@ permissions:
 jobs:
   release:
     runs-on: windows-latest
+    timeout-minutes: 45
     env:
       INNO_VERSION: 6.7.3
       INNO_SHA256: 9c73c3bae7ed48d44112a0f48e66742c00090bdb5bef71d9d3c056c66e97b732
@@ -39,14 +40,24 @@ jobs:
 
       - name: Install Inno Setup
         shell: pwsh
+        timeout-minutes: 10
         run: |
           $tag = "is-" + ($env:INNO_VERSION -replace '\.', '_')
           Invoke-WebRequest "https://github.com/jrsoftware/issrc/releases/download/$tag/innosetup-$env:INNO_VERSION.exe" -OutFile innosetup.exe
           $hash = (Get-FileHash innosetup.exe -Algorithm SHA256).Hash
           if ($hash -ne $env:INNO_SHA256) { throw "The Inno Setup download doesn't match its checksum ($hash)" }
-          Start-Process innosetup.exe -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER' -Wait
+          # Wait for the installer only: Start-Process -Wait would also wait for
+          # anything it leaves running.
+          $log = "$env:RUNNER_TEMP\innosetup-install.log"
+          $p = Start-Process .\innosetup.exe -PassThru -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER', '/NOICONS', "/LOG=$log"
+          $finished = $p.WaitForExit(300000)
+          Get-Process | Where-Object { $_.Path -like '*Inno Setup*' } | Format-Table Id, ProcessName, Path
           $iscc = "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
-          if (-not (Test-Path $iscc)) { throw "ISCC.exe wasn't installed" }
+          if (-not $finished -or -not (Test-Path $iscc)) {
+            $tail = if (Test-Path $log) { (Get-Content $log -Tail 15) -join '%0A' } else { 'no log' }
+            Write-Output "::error title=Inno Setup didn't install::finished=$finished%0A$tail"
+            throw "Inno Setup didn't install"
+          }
           Remove-Item innosetup.exe
           "ISCC=$iscc" >> $env:GITHUB_ENV
 
@@ -61,6 +72,7 @@ jobs:
             mingw-w64-ucrt-x86_64-ninja
 
       - name: Build, test and package
+        timeout-minutes: 25
         shell: msys2 {0}
         env:
           PUBLISHER: ${{ github.repository_owner }}
@@ -74,6 +86,7 @@ jobs:
           cmake --build build --target dist
 
       - name: Test the installer
+        timeout-minutes: 10
         shell: pwsh
         run: ./installer/test-installer.ps1 (Get-ChildItem build/dist/touchi-setup-*.exe).FullName
 

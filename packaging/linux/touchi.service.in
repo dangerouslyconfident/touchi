@@ -1,10 +1,10 @@
-# touchi as a systemd user service: starts with your desktop session.
+# touchi as a systemd user service: starts when you sign in.
 #   systemctl --user enable --now touchi
+# It needs no display of its own, so it doesn't wait for the desktop. If the
+# touchpad or /dev/uinput isn't accessible yet, it retries until it is.
 [Unit]
 Description=touchi: edge gestures for the touchpad
 Documentation=https://github.com/dangerouslyconfident/touchi
-PartOf=graphical-session.target
-After=graphical-session.target
 
 [Service]
 ExecStart=@TOUCHI_BIN@
@@ -12,4 +12,4 @@ Restart=on-failure
 RestartSec=5
 
 [Install]
-WantedBy=graphical-session.target
+WantedBy=default.target

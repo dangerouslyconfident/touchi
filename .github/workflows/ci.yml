@@ -38,7 +38,7 @@ jobs:
           ./build/touchi --list || true  # no touchpad here: shows what it can see
 
       - name: End-to-end test on a virtual touchpad
-        run: sudo tests/linux/e2e.sh build
+        run: sudo --preserve-env=GITHUB_ACTIONS tests/linux/e2e.sh build
 
       - name: Install
         run: |

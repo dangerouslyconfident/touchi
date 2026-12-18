@@ -17,9 +17,13 @@ trap cleanup EXIT
 modprobe uinput 2>/dev/null || true
 
 failures=0
+results=""
 expect() {  # expect <description> <actual> <op> <wanted>
-  if [ "$2" "$3" "$4" ]; then echo "ok    $1 ($2)"
-  else echo "FAIL  $1: got $2, wanted $3 $4"; failures=$((failures + 1)); fi
+  local line
+  if [ "$2" "$3" "$4" ]; then line="ok    $1 ($2)"
+  else line="FAIL  $1: got $2, wanted $3 $4"; failures=$((failures + 1)); fi
+  echo "$line"
+  results+="$line%0A"
 }
 count() { grep -c -- "$1" "$2" || true; }
 
@@ -59,4 +63,9 @@ expect "...and only the palm's"          "$down" -le 7
 expect "every press is released"         "$(count '^key 115 0$' "$work/keys.log")" -eq "$up"
 
 echo
+# On GitHub Actions, also show the results on the run's page.
+if [ -n "${GITHUB_ACTIONS:-}" ]; then
+  if [ "$failures" -eq 0 ]; then echo "::notice title=Linux end-to-end test::${results}"
+  else echo "::error title=Linux end-to-end test::${results}"; fi
+fi
 if [ "$failures" -eq 0 ]; then echo "all passed"; else echo "$failures failure(s)"; exit 1; fi

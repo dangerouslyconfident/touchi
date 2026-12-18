@@ -47,6 +47,10 @@ constexpr wchar_t kGlyphFolder = 0xE838;
 constexpr wchar_t kGlyphUndo = 0xE777;
 constexpr wchar_t kGlyphPlay = 0xE768;
 constexpr wchar_t kGlyphLightbulb = 0xE82F;
+constexpr wchar_t kGlyphKeyboard = 0xE765;
+
+// Choices for ignoring swipes after typing, in seconds.
+constexpr double kTypingGuardChoices[] = {0, 0.25, 0.5, 1};
 
 Color white(float a) { return {1, 1, 1, a}; }
 Color black(float a) { return {0, 0, 0, a}; }
@@ -225,11 +229,18 @@ class PadView : public ui::Widget {
 
     // Header: what this is, and whether fingers are being seen right now.
     c.text(L"Your touchpad", {rect.x + 16, rect.y + 10, 200, 20}, textStyle(12), p.text2);
-    const size_t fingers = st_->hasLive ? st_->live.contacts.size() : 0;
+    size_t fingers = 0, palms = 0;
+    if (st_->hasLive)
+      for (const Contact& f : st_->live.contacts) ++(f.palm ? palms : fingers);
     std::wstring status = L"Touch it to try";
     Color statusColor = p.text3;
+    if (palms > 0 && fingers == 0) {
+      status = L"Palm ignored";
+      statusColor = p.text2;
+    }
     if (fingers > 0) {
       status = fingers == 1 ? L"1 finger" : std::to_wstring(fingers) + L" fingers";
+      if (palms > 0) status += L", palm ignored";
       statusColor = p.text2;
       const float w = c.measure(status, textStyle(12)).width;
       c.fillCircle(rect.right() - 16 - w - 10, rect.y + 20, 4, p.accent);
@@ -288,6 +299,11 @@ class PadView : public ui::Widget {
       for (const Contact& f : st_->live.contacts) {
         const float x = g.pad.x + static_cast<float>(f.x / st_->live.size.width) * g.pad.w;
         const float y = g.pad.y + static_cast<float>(f.y / st_->live.size.height) * g.pad.h;
+        if (f.palm) {  // a hollow ring: seen, and ignored
+          c.fillCircle(x, y, r * 1.7f, p.text.alpha(0.06f));
+          c.strokeCircle(x, y, r * 1.7f, p.text3, 1.5f);
+          continue;
+        }
         const Color fill = st_->live.active      ? p.accent
                            : st_->live.candidate ? p.accent.alpha(0.6f)
                                                  : p.text.alpha(0.4f);
@@ -784,8 +800,15 @@ void SettingsWindow::build() {
   tips_ = add<Label>(
       kEdges,
       L"Start inside a shaded strip and slide along the edge. The pointer stays still while you "
-      L"do. Swipes into the middle, clicks, taps and two-finger gestures work as usual.",
+      L"do. Swipes into the middle, clicks, taps, palms and two-finger gestures work as usual.",
       wrapped(12), secondary);
+  typingCard_ = add<Card>(kEdges, kGlyphKeyboard, L"Ignore swipes right after typing", L"");
+  typingCard_->alignTop = true;
+  typingGuard_ = add<Segmented>(kEdges, std::vector<std::wstring>{L"Off", L"0.25 s", L"0.5 s", L"1 s"},
+                                [this](int i) {
+                                  state_.settings.typingGuardSeconds = kTypingGuardChoices[i];
+                                  commit();
+                                });
   edgeTabs_ = add<Segmented>(kEdges, std::vector<std::wstring>{L"Left", L"Right", L"Top", L"Bottom"},
                              [this](int i) { select(static_cast<Edge>(i)); });
   actionCaption_ = add<Label>(kEdges, L"", textStyle(14, DWRITE_FONT_WEIGHT_SEMI_BOLD));
@@ -1020,6 +1043,9 @@ void SettingsWindow::layoutEdges(float x0, float cw) {
   const float tipsH = ui::measureText(tips_->text, tips_->style, tipsW).height;
   tipsCard_->rect = {x0, tipsTop, left, tipsH + 62};
   tips_->rect = {x0 + 58, tipsTop + 42, tipsW, tipsH + 2};
+  const float typingTop = tipsCard_->rect.bottom() + 12;
+  typingCard_->rect = {x0, typingTop, left, 94};
+  typingGuard_->rect = {x0 + 58, typingTop + 44, left - 58 - 18, 32};
 
   float y = kContentTop;
   edgeTabs_->rect = {rx, y, rw, 36};
@@ -1215,6 +1241,12 @@ void SettingsWindow::refresh() {
     sensitivity_->set(e.stepMm);
   }
   invert_->set(e.invert);
+  int nearest = 0;
+  for (int i = 0; i < static_cast<int>(std::size(kTypingGuardChoices)); ++i)
+    if (std::fabs(kTypingGuardChoices[i] - s.typingGuardSeconds) <
+        std::fabs(kTypingGuardChoices[nearest] - s.typingGuardSeconds))
+      nearest = i;
+  typingGuard_->selected = nearest;
   auto [fwd, back] = directions(state_.selected, e.invert);
   keyForwardLabel_->text = std::wstring(L"Sliding ") + fwd + L" presses";
   keyBackwardLabel_->text = std::wstring(L"Sliding ") + back + L" presses";

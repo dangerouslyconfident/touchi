@@ -93,6 +93,28 @@ void ActionWorker::endLevel(uint64_t gesture) {
   push(std::move(c));
 }
 
+void ActionWorker::cancelLevel(uint64_t gesture) {
+  Command c;
+  c.kind = Command::Kind::Cancel;
+  c.gesture = gesture;
+  push(std::move(c));
+}
+
+void ActionWorker::report(const OsdInfo& info) {
+  std::lock_guard lock(osdMutex_);
+  osd_ = info;
+  if (osdPosted_) return;  // the UI hasn't taken the last one yet: it'll get this instead
+  osdPosted_ = PostMessageW(ui_, WM_TOUCHI_OSD, 0, 0) != FALSE;
+}
+
+bool ActionWorker::takeOsd(OsdInfo& out) {
+  std::lock_guard lock(osdMutex_);
+  if (!osdPosted_) return false;
+  out = osd_;
+  osdPosted_ = false;
+  return true;
+}
+
 void ActionWorker::step(Action action, Edge edge, int steps, int net,
                         const std::string& keyForward, const std::string& keyBackward) {
   Command c;
@@ -131,13 +153,9 @@ void ActionWorker::run() {
       Edge edge = Edge::Bottom;
       bool ok = false;
       double base = 0;
-      bool muted = false;
+      bool muted = false;       // now
+      bool wasMuted = false;    // when the gesture started
     } level;
-
-    auto report = [this](const OsdInfo& info) {
-      auto* copy = new OsdInfo(info);
-      if (!PostMessageW(ui_, WM_TOUCHI_OSD, 0, reinterpret_cast<LPARAM>(copy))) delete copy;
-    };
 
     for (;;) {
       Command c;
@@ -159,6 +177,7 @@ void ActionWorker::run() {
           level.edge = c.edge;
           if (c.action == Action::Volume) level.ok = volume.open(level.base, level.muted);
           if (c.action == Action::Brightness) level.ok = brightness.open(c.cursor, level.base);
+          level.wasMuted = level.muted;
           OsdInfo info;
           info.action = c.action;
           info.edge = c.edge;
@@ -193,6 +212,26 @@ void ActionWorker::run() {
             level = {};
           }
           break;
+        case Command::Kind::Cancel: {
+          if (c.gesture != level.gesture) break;
+          if (level.ok) {
+            if (level.action == Action::Volume) {
+              volume.set(level.base, false);
+              if (level.wasMuted && !level.muted) volume.setMute(true);
+            } else {
+              brightness.set(level.base);
+            }
+          }
+          OsdInfo info;
+          info.action = level.action;
+          info.edge = level.edge;
+          info.cancelled = true;
+          report(info);
+          volume.close();
+          brightness.close();
+          level = {};
+          break;
+        }
         case Command::Kind::Step: {
           performStep(c.action, c.steps, c.keyForward, c.keyBackward);
           OsdInfo info;

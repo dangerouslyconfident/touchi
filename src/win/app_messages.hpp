@@ -13,7 +13,7 @@ namespace touchi {
 // pointer, the receiver owns the object and deletes it.
 inline constexpr UINT WM_TOUCHI_PADINFO = WM_APP + 1;       // PadInfo*
 inline constexpr UINT WM_TOUCHI_LIVE = WM_APP + 2;          // LiveFrame*
-inline constexpr UINT WM_TOUCHI_OSD = WM_APP + 3;           // OsdInfo*
+inline constexpr UINT WM_TOUCHI_OSD = WM_APP + 3;           // popup news: ActionWorker::takeOsd
 inline constexpr UINT WM_TOUCHI_SHOWSETTINGS = WM_APP + 4;  // sent by a second launch
 inline constexpr UINT WM_TOUCHI_TRAY = WM_APP + 5;          // tray icon callback
 inline constexpr UINT WM_TOUCHI_QUIT = WM_APP + 6;          // sent by "touchi --quit" (the installer)
@@ -45,6 +45,7 @@ struct OsdInfo {
   double level = 0;       // continuous actions, 0..1
   bool muted = false;
   int steps = 0;          // stepped actions: net steps in this gesture
+  bool cancelled = false; // the gesture was a palm and has been undone: hide the popup
 };
 
 }  // namespace touchi

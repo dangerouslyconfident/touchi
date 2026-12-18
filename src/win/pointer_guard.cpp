@@ -4,9 +4,15 @@ namespace touchi {
 
 PointerGuard* PointerGuard::instance_ = nullptr;
 
-PointerGuard::~PointerGuard() { uninstall(); }
+PointerGuard::~PointerGuard() { update(false, true); }
 
-bool PointerGuard::install() {
+bool PointerGuard::selfTest() {
+  const bool ok = hook();
+  unhook();
+  return ok;
+}
+
+bool PointerGuard::hook() {
   if (hook_) return true;
   instance_ = this;
   hook_ = SetWindowsHookExW(WH_MOUSE_LL, hookProc, GetModuleHandleW(nullptr), 0);
@@ -14,8 +20,7 @@ bool PointerGuard::install() {
   return hook_ != nullptr;
 }
 
-void PointerGuard::uninstall() {
-  update(false, true);
+void PointerGuard::unhook() {
   if (hook_) UnhookWindowsHookEx(hook_);
   hook_ = nullptr;
   if (instance_ == this) instance_ = nullptr;
@@ -24,12 +29,14 @@ void PointerGuard::uninstall() {
 void PointerGuard::update(bool suppress, bool release) {
   if (suppress == suppress_) return;
   if (suppress) {
+    if (!hook()) return;  // can't hold the cursor: it just moves as usual
     GetCursorPos(&anchor_);
     heldX_ = heldY_ = 0;
     suppress_ = true;
     return;
   }
   suppress_ = false;
+  unhook();
   if (release && (heldX_ != 0 || heldY_ != 0))
     SetCursorPos(anchor_.x + heldX_, anchor_.y + heldY_);
   heldX_ = heldY_ = 0;

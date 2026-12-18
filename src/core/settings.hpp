@@ -64,6 +64,7 @@ inline constexpr double kMinStepMm = 2, kMaxStepMm = 30;
 inline constexpr double kMinPopupSize = 60, kMaxPopupSize = 160;
 inline constexpr double kMinPopupOpacity = 30, kMaxPopupOpacity = 100;
 inline constexpr double kMinPopupSeconds = 0.5, kMaxPopupSeconds = 5;
+inline constexpr double kMinTypingGuard = 0, kMaxTypingGuard = 2;
 
 struct EdgeSettings {
   Action action = Action::None;
@@ -93,6 +94,8 @@ struct Settings {
   bool enabled = true;
   Appearance theme = Appearance::Auto;  // of the settings window and tray menu
   bool runAsAdmin = false;              // so key presses reach apps running as administrator
+  // Palm rejection: swipes that start this soon after a key press are ignored. 0 = off.
+  double typingGuardSeconds = 0.5;
   PopupSettings popup;
   std::array<EdgeSettings, kEdgeCount> edges{};
 

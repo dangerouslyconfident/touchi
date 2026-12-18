@@ -1,0 +1,20 @@
+# touchi reads the touchpad and presses keys through a virtual keyboard.
+# These rules let the person signed in at the computer do both, the same way
+# the system lets them use the sound card and the screen ("uaccess"). Nobody
+# else, such as other users or remote logins, gets access.
+#
+# Install:
+#   sudo cp 70-touchi.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload && sudo udevadm trigger
+# then sign out and back in.
+
+# Reading the touchpad.
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_TOUCHPAD}=="1", TAG+="uaccess"
+
+# Pressing keys (volume, brightness, arrows...) through a virtual keyboard.
+KERNEL=="uinput", SUBSYSTEM=="misc", OPTIONS+="static_node=uinput", TAG+="uaccess"
+
+# Optional: "ignore swipes right after typing" needs to see that a key was
+# pressed. touchi only uses the time, never which key, but this line lets any
+# program you run read your keyboards, so it's off unless you remove the "#".
+#SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_KEYBOARD}=="1", TAG+="uaccess"

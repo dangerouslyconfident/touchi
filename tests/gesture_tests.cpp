@@ -1,4 +1,5 @@
-// Tests for the platform-independent gesture engine and settings parser.
+// Tests for the platform-independent code: gesture engine, gesture actions,
+// settings parser and the Linux multitouch parser.
 #include <cmath>
 #include <cstdio>
 #include <functional>
@@ -6,6 +7,8 @@
 #include <vector>
 
 #include "core/gesture.hpp"
+#include "core/gesture_actions.hpp"
+#include "core/mt_parser.hpp"
 #include "core/settings.hpp"
 
 using namespace touchi;
@@ -24,17 +27,20 @@ void check(bool ok, const char* what, int line) {
 
 constexpr PadSize kPad{120, 75};
 
-// Drives the engine with one finger and records what comes out.
+// Drives the engine with one finger and records what comes out. Each frame is
+// 8 ms after the last, like a touchpad reporting at 125 Hz.
 struct Driver {
   GestureEngine engine;
   std::vector<GestureEvent> events;
   bool suppress = false;
   bool released = false;
+  double now = 1000;
 
   explicit Driver(const Settings& s = Settings::defaults()) { engine.setSettings(s); }
 
   void frame(std::vector<Contact> contacts, bool button = false) {
-    EngineResult r = engine.update(contacts, button, kPad);
+    now += 8;
+    EngineResult r = engine.update(contacts, button, kPad, now);
     events.insert(events.end(), r.events.begin(), r.events.end());
     suppress = r.suppressPointer;
     released = released || r.releasePointer;
@@ -194,11 +200,176 @@ void testTapInZone() {
   CHECK(d.engine.state() == GestureEngine::State::Idle);
 }
 
-void testRestingFingerStaysCandidate() {
+void testRestingFingerLetsGo() {
   Driver d;
-  for (int i = 0; i < 50; ++i) d.frame({{1, 117 + (i % 2) * 0.3, 40}});
+  for (int i = 0; i < 50; ++i) d.frame({{1, 117 + (i % 2) * 0.3, 40}});  // 400 ms
+  CHECK(d.engine.state() == GestureEngine::State::Candidate);
+  CHECK(d.suppress);
+  for (int i = 0; i < 40; ++i) d.frame({{1, 117, 40}});  // past 600 ms: it's resting
+  CHECK(d.engine.state() == GestureEngine::State::Passthrough);
+  CHECK(!d.suppress);
+  CHECK(d.released);
+  d.slide(117, 40, 117, 10);  // sliding now is too late: still the same touch
+  CHECK(d.events.empty());
+}
+
+void testWaitsToSettleBeforeDeciding() {
+  Driver d;
+  d.frame({{1, 117, 50}});
+  d.frame({{1, 117, 44}});  // 6 mm along the edge in 8 ms: too soon to tell
   CHECK(d.engine.state() == GestureEngine::State::Candidate);
   CHECK(d.events.empty());
+  for (int i = 0; i < 8; ++i) d.frame({{1, 117, 44 - i * 0.5}});
+  CHECK(d.engine.state() == GestureEngine::State::Active);
+  CHECK(d.count(GestureEvent::Type::Begin) == 1);
+  CHECK(std::fabs(d.travel() - 9.5) < 1e-6);  // nothing lost while it settled
+}
+
+void testFlaggedPalmIgnored() {
+  Driver d;
+  for (int i = 0; i <= 20; ++i) d.frame({{1, 117, 60.0 - i * 2, true}});
+  CHECK(d.events.empty());
+  CHECK(!d.suppress);
+  CHECK(d.engine.state() == GestureEngine::State::Idle);  // a palm alone is nothing
+}
+
+void testPalmElsewhereDoesntBlockFinger() {
+  Driver d;
+  Contact palm{9, 20, 70, true};  // heel of the hand resting at the bottom left
+  for (int i = 0; i <= 20; ++i) d.frame({palm, {1, 117, 60.0 - i * 2}});
+  CHECK(d.count(GestureEvent::Type::Begin) == 1);
+  CHECK(d.allOnEdge(Edge::Right));
+}
+
+void testPalmFlaggedLateCancels() {
+  Driver d;
+  d.slide(117, 60, 117, 40);
+  CHECK(d.engine.state() == GestureEngine::State::Active);
+  d.frame({{1, 117, 38, true}});  // the touchpad now says it was a palm
+  CHECK(d.count(GestureEvent::Type::Cancel) == 1);
+  CHECK(d.count(GestureEvent::Type::End) == 0);
+  CHECK(!d.suppress);
+  d.frame({{1, 117, 30, false}});  // the flag drops again: still a palm until it lifts
+  CHECK(d.count(GestureEvent::Type::Begin) == 1);
+  CHECK(d.engine.state() == GestureEngine::State::Idle);
+  d.lift();
+  d.slide(117, 60, 117, 40);  // a new touch with the same id is a finger again
+  CHECK(d.count(GestureEvent::Type::Begin) == 2);
+}
+
+void testPalmDuringCandidateReleases() {
+  Driver d;
+  d.frame({{1, 117, 40}});
+  CHECK(d.suppress);
+  d.frame({{1, 117, 40, true}});
+  CHECK(!d.suppress);
+  CHECK(d.released);
+  CHECK(d.events.empty());
+}
+
+void testTypingGuard() {
+  Driver d;
+  d.engine.noteTyping(d.now);
+  d.now += 300;  // 0.3 s later: inside the default 0.5 s
+  d.slide(117, 60, 117, 20);
+  CHECK(d.events.empty());
+  CHECK(!d.suppress);
+  d.lift();
+  d.now += 300;
+  d.slide(117, 60, 117, 20);  // 0.6 s+ after typing: works
+  CHECK(d.count(GestureEvent::Type::Begin) == 1);
+
+  Settings off = Settings::defaults();
+  off.typingGuardSeconds = 0;
+  Driver e(off);
+  e.engine.noteTyping(e.now);
+  e.slide(117, 60, 117, 20);
+  CHECK(e.count(GestureEvent::Type::Begin) == 1);
+}
+
+void testGestureActionsContinuous() {
+  Settings s = Settings::defaults();  // right edge: volume, 100% per full swipe
+  GestureActions actions;
+  ActionCommand c;
+  CHECK(actions.onEvent({GestureEvent::Type::Begin, Edge::Right, 0}, s, kPad, c));
+  CHECK(c.kind == ActionCommand::Kind::BeginLevel && c.action == Action::Volume);
+  const uint64_t id = c.gesture;
+  CHECK(actions.onEvent({GestureEvent::Type::Move, Edge::Right, 15}, s, kPad, c));
+  CHECK(c.kind == ActionCommand::Kind::Level && c.gesture == id);
+  CHECK(std::fabs(c.change - 0.2) < 1e-9);  // 15 of 75 mm
+  CHECK(actions.onEvent({GestureEvent::Type::Move, Edge::Right, -7.5}, s, kPad, c));
+  CHECK(std::fabs(c.change - 0.1) < 1e-9);  // total, not the difference
+  CHECK(actions.onEvent({GestureEvent::Type::Cancel, Edge::Right, 0}, s, kPad, c));
+  CHECK(c.kind == ActionCommand::Kind::CancelLevel && c.gesture == id);
+  CHECK(!actions.onEvent({GestureEvent::Type::Move, Edge::Right, 5}, s, kPad, c));  // over
+}
+
+void testGestureActionsStepped() {
+  Settings s = Settings::defaults();  // top edge: seek, 6 mm per step
+  GestureActions actions;
+  ActionCommand c;
+  CHECK(!actions.onEvent({GestureEvent::Type::Begin, Edge::Top, 0}, s, kPad, c));
+  CHECK(!actions.onEvent({GestureEvent::Type::Move, Edge::Top, 5}, s, kPad, c));
+  CHECK(actions.onEvent({GestureEvent::Type::Move, Edge::Top, 8}, s, kPad, c));
+  CHECK(c.kind == ActionCommand::Kind::Step && c.steps == 2 && c.net == 2);  // 13 mm
+  CHECK(actions.onEvent({GestureEvent::Type::Move, Edge::Top, -14}, s, kPad, c));
+  CHECK(c.steps == -2 && c.net == 0);  // back to -1 mm: two steps back
+  CHECK(!actions.onEvent({GestureEvent::Type::End, Edge::Top, 0}, s, kPad, c));
+}
+
+void testMtParser() {
+  using namespace evdev;
+  MtParser p;
+  p.configure({0, 1200, 12}, {0, 800, 12}, 5);  // 100 x 66.7 mm
+  CHECK(p.sizeMeasured());
+  CHECK(std::fabs(p.size().width - 100) < 1e-9);
+  // A finger lands in slot 0.
+  p.feed(kEvAbs, kAbsMtSlot, 0);
+  p.feed(kEvAbs, kAbsMtTrackingId, 42);
+  p.feed(kEvAbs, kAbsMtPositionX, 1140);
+  p.feed(kEvAbs, kAbsMtPositionY, 400);
+  CHECK(p.feed(kEvSyn, kSynReport, 0));
+  CHECK(p.contacts().size() == 1);
+  CHECK(p.contacts()[0].id == 42);
+  CHECK(std::fabs(p.contacts()[0].x - 95) < 1e-9);
+  CHECK(!p.contacts()[0].palm);
+  // A palm lands in slot 1 while the finger moves; then the button goes down.
+  p.feed(kEvAbs, kAbsMtPositionY, 380);  // still slot 0
+  p.feed(kEvAbs, kAbsMtSlot, 1);
+  p.feed(kEvAbs, kAbsMtTrackingId, 43);
+  p.feed(kEvAbs, kAbsMtToolType, kMtToolPalm);
+  p.feed(kEvAbs, kAbsMtPositionX, 100);
+  p.feed(kEvAbs, kAbsMtPositionY, 700);
+  p.feed(kEvKey, kBtnLeft, 1);
+  CHECK(p.feed(kEvSyn, kSynReport, 0));
+  CHECK(p.contacts().size() == 2);
+  CHECK(std::fabs(p.contacts()[0].y - 380 / 12.0) < 1e-9);
+  CHECK(p.contacts()[1].palm);
+  CHECK(p.button());
+  // Both lift.
+  p.feed(kEvAbs, kAbsMtTrackingId, -1);
+  p.feed(kEvAbs, kAbsMtSlot, 0);
+  p.feed(kEvAbs, kAbsMtTrackingId, -1);
+  p.feed(kEvKey, kBtnLeft, 0);
+  CHECK(p.feed(kEvSyn, kSynReport, 0));
+  CHECK(p.contacts().empty());
+  CHECK(!p.button());
+  // Lost events: the rest of that frame is skipped and a resync is asked for.
+  p.feed(kEvAbs, kAbsMtTrackingId, 50);
+  p.feed(kEvSyn, kSynDropped, 0);
+  p.feed(kEvAbs, kAbsMtPositionX, 600);
+  CHECK(p.feed(kEvSyn, kSynReport, 0));
+  CHECK(p.needsResync());
+  p.setSlot(0, 50, 600, 400, false);
+  p.feed(kEvAbs, kAbsMtPositionX, 610);
+  CHECK(p.feed(kEvSyn, kSynReport, 0));
+  CHECK(!p.needsResync());
+  CHECK(p.contacts().size() == 1 && p.contacts()[0].id == 50);
+
+  MtParser guess;  // no resolution: a typical width, square units
+  guess.configure({0, 3000, 0}, {0, 2000, 0}, 5);
+  CHECK(!guess.sizeMeasured());
+  CHECK(std::fabs(guess.size().width - 105) < 1e-9 && std::fabs(guess.size().height - 70) < 1e-9);
 }
 
 void testZoneWidth() {
@@ -214,6 +385,7 @@ void testSettingsRoundTrip() {
   s.enabled = false;
   s.theme = Appearance::Dark;
   s.runAsAdmin = true;
+  s.typingGuardSeconds = 1.25;
   s.popup.show = false;
   s.popup.style = PopupStyle::Vertical;
   s.popup.position = PopupPosition::TopRight;
@@ -230,6 +402,7 @@ void testSettingsRoundTrip() {
   CHECK(!back.enabled);
   CHECK(back.theme == Appearance::Dark);
   CHECK(back.runAsAdmin);
+  CHECK(back.typingGuardSeconds == 1.25);
   const PopupSettings& p = back.popup;
   CHECK(!p.show);
   CHECK(p.style == PopupStyle::Vertical);
@@ -314,7 +487,16 @@ int main() {
       {"second finger during active ends", testSecondFingerDuringActiveEnds},
       {"click during candidate releases", testClickDuringCandidateReleases},
       {"tap in zone", testTapInZone},
-      {"resting finger stays candidate", testRestingFingerStaysCandidate},
+      {"resting finger lets go", testRestingFingerLetsGo},
+      {"waits to settle before deciding", testWaitsToSettleBeforeDeciding},
+      {"flagged palm ignored", testFlaggedPalmIgnored},
+      {"palm elsewhere doesn't block a finger", testPalmElsewhereDoesntBlockFinger},
+      {"palm flagged late cancels", testPalmFlaggedLateCancels},
+      {"palm during candidate releases", testPalmDuringCandidateReleases},
+      {"typing guard", testTypingGuard},
+      {"gesture actions: continuous", testGestureActionsContinuous},
+      {"gesture actions: stepped", testGestureActionsStepped},
+      {"multitouch parser", testMtParser},
       {"zone width", testZoneWidth},
       {"settings round trip", testSettingsRoundTrip},
       {"settings parsing is forgiving", testSettingsParsingIsForgiving},

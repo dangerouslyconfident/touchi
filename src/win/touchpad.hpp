@@ -26,7 +26,7 @@ struct TouchpadInfo {
 };
 
 struct TouchFrame {
-  std::vector<Contact> contacts;  // confident fingers that are touching
+  std::vector<Contact> contacts;  // everything touching; palms are flagged
   bool button = false;            // the pad's physical button is pressed
 };
 
@@ -41,12 +41,18 @@ class TouchpadReader {
   static std::vector<HANDLE> findTouchpads();
   // Delivers touchpad reports to `hwnd` as WM_INPUT even when it is in the background.
   static bool registerWindow(HWND hwnd);
+  // Also delivers key presses, for palm rejection's typing guard. Only the
+  // fact that a key went down is used, never which key.
+  static bool watchKeyboard(HWND hwnd, bool on);
 
   // Parses and caches the device's description; nullptr if it is not a usable touchpad.
   const TouchpadInfo* info(HANDLE device);
 
   using FrameHandler = std::function<void(const TouchpadInfo&, const TouchFrame&)>;
-  void onRawInput(HRAWINPUT input, const FrameHandler& handler);
+  enum class Input { Other, Touchpad, KeyPress };
+  // Reads one WM_INPUT. Touchpad frames go to `handler`; a key press (on a real
+  // keyboard, not a modifier on its own) is reported as KeyPress.
+  Input onRawInput(HRAWINPUT input, const FrameHandler& handler);
   void forget(HANDLE device);
 
  private:

@@ -13,11 +13,12 @@
 //                       is shown, saved or changed), run the steps and save snapshots:
 //                       theme:<auto|light|dark>  page:<edges|popup|general|about>
 //                       click:<x>,<y> (DIPs)  key:<vk>  wait:<ms>
-//                       finger:<x>,<y>[,candidate|active[,<edge>]] (mm)  shot:<name>
+//                       finger:<x>,<y>[,candidate|active|palm[,<edge>]] (mm)  shot:<name>
 //                       frame:<name> (a snapshot without waiting for animations)
 #include <windows.h>
 #include <objbase.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -119,6 +120,13 @@ int info() {
   return 0;
 }
 
+double steadyMs() {
+  LARGE_INTEGER f, t;
+  QueryPerformanceFrequency(&f);
+  QueryPerformanceCounter(&t);
+  return static_cast<double>(t.QuadPart) * 1000.0 / static_cast<double>(f.QuadPart);
+}
+
 struct LiveState {
   TouchpadReader reader;
   GestureEngine engine;
@@ -129,24 +137,31 @@ struct LiveState {
 LRESULT CALLBACK liveProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
   auto* state = reinterpret_cast<LiveState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
   if (msg == WM_INPUT && state) {
-    state->reader.onRawInput(reinterpret_cast<HRAWINPUT>(lParam), [state](const TouchpadInfo& pad,
-                                                                           const TouchFrame& f) {
-      EngineResult r = state->engine.update(f.contacts, f.button, pad.size);
-      ++state->frames;
-      // Print when the finger count changes, then every 10th frame.
-      if (f.contacts.size() != state->lastCount || state->frames % 10 == 0) {
-        std::printf("%2zu finger(s)%s", f.contacts.size(), f.button ? " [click]" : "");
-        for (const Contact& c : f.contacts) std::printf("  #%u (%.1f, %.1f)", c.id, c.x, c.y);
-        std::printf("\n");
-        state->lastCount = f.contacts.size();
-      }
-      static const char* kTypes[] = {"BEGIN", "move", "END"};
-      for (const GestureEvent& e : r.events)
-        std::printf("    %-5s %-11s %+.1f mm\n", kTypes[static_cast<int>(e.type)],
-                    edgeName(e.edge), e.travelMm);
-      if (r.releasePointer) std::printf("    (not an edge gesture: cursor released)\n");
+    const auto input = state->reader.onRawInput(
+        reinterpret_cast<HRAWINPUT>(lParam), [state](const TouchpadInfo& pad, const TouchFrame& f) {
+          EngineResult r = state->engine.update(f.contacts, f.button, pad.size, steadyMs());
+          ++state->frames;
+          // Print when the contact count changes, then every 10th frame.
+          if (f.contacts.size() != state->lastCount || state->frames % 10 == 0) {
+            std::printf("%2zu contact(s)%s", f.contacts.size(), f.button ? " [click]" : "");
+            for (const Contact& c : f.contacts)
+              std::printf("  #%u (%.1f, %.1f)%s", c.id, c.x, c.y,
+                          state->engine.isPalm(c) ? " palm" : "");
+            std::printf("\n");
+            state->lastCount = f.contacts.size();
+          }
+          static const char* kTypes[] = {"BEGIN", "move", "END", "CANCEL"};
+          for (const GestureEvent& e : r.events)
+            std::printf("    %-6s %-11s %+.1f mm\n", kTypes[static_cast<int>(e.type)],
+                        edgeName(e.edge), e.travelMm);
+          if (r.releasePointer) std::printf("    (not an edge gesture: cursor released)\n");
+          std::fflush(stdout);
+        });
+    if (input == TouchpadReader::Input::KeyPress) {
+      state->engine.noteTyping(steadyMs());
+      std::printf("    (typing: swipes ignored for a moment)\n");
       std::fflush(stdout);
-    });
+    }
   }
   if (msg == WM_TIMER) PostQuitMessage(0);
   return DefWindowProcW(hwnd, msg, wParam, lParam);
@@ -158,7 +173,7 @@ int live(int seconds) {
   wc.cbSize = sizeof wc;
   wc.lpfnWndProc = liveProc;
   wc.hInstance = GetModuleHandleW(nullptr);
-  wc.lpszClassName = L"TpdiagLive";
+  wc.lpszClassName = L"TouchiDiagLive";
   RegisterClassExW(&wc);
   HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr,
                               wc.hInstance, nullptr);
@@ -167,6 +182,7 @@ int live(int seconds) {
     std::printf("Couldn't register for touchpad input.\n");
     return 1;
   }
+  TouchpadReader::watchKeyboard(hwnd, true);  // for the typing guard
   std::printf("Listening for %d seconds with the default edge settings. Touch the pad.\n", seconds);
   std::fflush(stdout);
   SetTimer(hwnd, 1, seconds * 1000, nullptr);
@@ -195,15 +211,28 @@ int osdDemo(const std::wstring& kind, double value, int argc, wchar_t** argv) {
   else if (kind == L"none") info.action = Action::Brightness, info.available = false;
   else return std::printf("Unknown kind.\n"), 1;
 
-  // Keep it on screen for three seconds (it fades on its own after about one).
-  const ULONGLONG until = GetTickCount64() + 3000;
+  // Like a real swipe: an update every 8 ms for two seconds (levels glide up
+  // and back to `value`), then nothing while the popup waits and fades out.
   MSG msg;
-  while (GetTickCount64() < until) {
+  const ULONGLONG start = GetTickCount64();
+  const double target = info.level;
+  while (GetTickCount64() - start < 2000) {
+    if (isContinuous(info.action) && info.available && !info.muted) {
+      const double t = static_cast<double>(GetTickCount64() - start) / 2000;
+      info.level = std::clamp(target + 0.2 * std::sin(t * 6.2831853), 0.0, 1.0);
+    }
     osd.show(info);
     while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
-    Sleep(200);
+    Sleep(8);
   }
-  return 0;
+  const ULONGLONG released = GetTickCount64();
+  while (osd.visible() && GetTickCount64() - released < 6000) {
+    if (MsgWaitForMultipleObjects(0, nullptr, FALSE, 100, QS_ALLINPUT) == WAIT_OBJECT_0)
+      while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
+  }
+  std::printf("%s %llu ms after the last update\n", osd.visible() ? "still showing" : "faded out",
+              GetTickCount64() - released);
+  return osd.visible() ? 1 : 0;
 }
 
 // Small sizes are stored as plain 32-bit bitmaps, which everything reads; the
@@ -365,7 +394,7 @@ int uiTest(const std::wstring& prefix, int argc, wchar_t** argv) {
       double x = 0, y = 0;
       wchar_t state[32] = L"", edge[32] = L"";
       swscanf(arg.c_str(), L"%lf,%lf,%31l[a-z],%31l[a-z]", &x, &y, state, edge);
-      frame.contacts.push_back({1, x, y});
+      frame.contacts.push_back({1, x, y, wcscmp(state, L"palm") == 0});
       frame.candidate = wcscmp(state, L"candidate") == 0;
       frame.active = wcscmp(state, L"active") == 0;
       for (Edge e : kAllEdges)

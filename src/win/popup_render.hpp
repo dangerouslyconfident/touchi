@@ -25,6 +25,13 @@ inline constexpr float kPopupShadow = 16;
 // Draws the popup to fill `r`, which should have popupSize's proportions.
 void drawPopup(ui::Canvas& c, const ui::Rect& r, const PopupLook& look, const OsdInfo& info,
                bool shadow);
+// The two halves of drawPopup: the frame (shadow, background, border) only
+// changes with the look and size, so the on-screen popup draws it once and
+// reuses it, redrawing only the content as the level changes.
+void drawPopupFrame(ui::Canvas& c, const ui::Rect& r, const PopupLook& look, const OsdInfo& info,
+                    bool shadow);
+void drawPopupContent(ui::Canvas& c, const ui::Rect& r, const PopupLook& look,
+                      const OsdInfo& info);
 
 // Segoe Fluent Icons glyph for what the popup shows.
 wchar_t popupGlyph(const OsdInfo& info);

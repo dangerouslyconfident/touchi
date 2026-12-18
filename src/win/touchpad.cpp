@@ -10,6 +10,8 @@
 #include <cmath>
 #include <cwctype>
 
+#include "win/keys.hpp"
+
 namespace touchi {
 namespace {
 
@@ -173,6 +175,15 @@ bool TouchpadReader::registerWindow(HWND hwnd) {
   return RegisterRawInputDevices(&rid, 1, sizeof rid) != FALSE;
 }
 
+bool TouchpadReader::watchKeyboard(HWND hwnd, bool on) {
+  RAWINPUTDEVICE rid{};
+  rid.usUsagePage = kPageGenericDesktop;
+  rid.usUsage = 0x06;  // keyboard
+  rid.dwFlags = on ? RIDEV_INPUTSINK : RIDEV_REMOVE;
+  rid.hwndTarget = on ? hwnd : nullptr;
+  return RegisterRawInputDevices(&rid, 1, sizeof rid) != FALSE;
+}
+
 TouchpadReader::Device* TouchpadReader::device(HANDLE handle) {
   if (handle == nullptr) return nullptr;
   auto it = devices_.find(handle);
@@ -292,18 +303,25 @@ const TouchpadInfo* TouchpadReader::info(HANDLE handle) {
 
 void TouchpadReader::forget(HANDLE handle) { devices_.erase(handle); }
 
-void TouchpadReader::onRawInput(HRAWINPUT input, const FrameHandler& handler) {
+TouchpadReader::Input TouchpadReader::onRawInput(HRAWINPUT input, const FrameHandler& handler) {
   UINT size = 0;
   if (GetRawInputData(input, RID_INPUT, nullptr, &size, sizeof(RAWINPUTHEADER)) != 0 || size == 0)
-    return;
+    return Input::Other;
   if (buffer_.size() < size) buffer_.resize(size);
   if (GetRawInputData(input, RID_INPUT, buffer_.data(), &size, sizeof(RAWINPUTHEADER)) ==
       static_cast<UINT>(-1))
-    return;
+    return Input::Other;
   const RAWINPUT* ri = reinterpret_cast<const RAWINPUT*>(buffer_.data());
-  if (ri->header.dwType != RIM_TYPEHID) return;
+  if (ri->header.dwType == RIM_TYPEKEYBOARD) {
+    // Keys sent by programs (including touchi's own) have no device.
+    const RAWKEYBOARD& k = ri->data.keyboard;
+    const bool typed = ri->header.hDevice != nullptr && !(k.Flags & RI_KEY_BREAK) &&
+                       !isModifierKey(k.VKey);
+    return typed ? Input::KeyPress : Input::Other;
+  }
+  if (ri->header.dwType != RIM_TYPEHID) return Input::Other;
   Device* d = device(ri->header.hDevice);
-  if (!d || !d->usable) return;
+  if (!d || !d->usable) return Input::Other;
 
   PHIDP_PREPARSED_DATA pp = d->preparsed();
   const DWORD reportSize = ri->data.hid.dwSizeHid;
@@ -321,7 +339,8 @@ void TouchpadReader::onRawInput(HRAWINPUT input, const FrameHandler& handler) {
       count = static_cast<ULONG>(d->slots.size());
     }
     if (!continuation) {
-      d->pending = TouchFrame{};
+      d->pending.contacts.clear();  // keeps its capacity: no allocation per frame
+      d->pending.button = false;
       d->expected = count;
       d->received = 0;
     }
@@ -348,7 +367,7 @@ void TouchpadReader::onRawInput(HRAWINPUT input, const FrameHandler& handler) {
           if (d->usageBuffer[u] == kUsageConfidence) confident = true;
         }
       }
-      if (!tip || !confident) continue;  // lifted finger or palm
+      if (!tip) continue;  // lifted
 
       ULONG id = 0, x = 0, y = 0;
       HidP_GetUsageValue(HidP_Input, kPageDigitizer, slot.link, kUsageContactId, &id, pp, report,
@@ -365,6 +384,7 @@ void TouchpadReader::onRawInput(HRAWINPUT input, const FrameHandler& handler) {
       c.id = id;
       c.x = std::clamp(fx, 0.0, 1.0) * d->info.size.width;
       c.y = std::clamp(fy, 0.0, 1.0) * d->info.size.height;
+      c.palm = !confident;  // the gesture engine decides what to do with palms
       d->pending.contacts.push_back(c);
     }
 
@@ -373,6 +393,7 @@ void TouchpadReader::onRawInput(HRAWINPUT input, const FrameHandler& handler) {
       d->expected = d->received = 0;
     }
   }
+  return Input::Touchpad;
 }
 
 }  // namespace touchi

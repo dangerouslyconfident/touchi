@@ -10,6 +10,7 @@
 #include <thread>
 
 #include "core/gesture.hpp"
+#include "core/gesture_actions.hpp"
 #include "win/pointer_guard.hpp"
 #include "win/touchpad.hpp"
 
@@ -40,6 +41,7 @@ class InputService {
   void onEvent(const GestureEvent& event, const TouchpadInfo& pad);
   void announcePad();
   void postLive(const TouchpadInfo& pad, const TouchFrame& frame, const GestureEngine& engine);
+  void watchKeyboard();
 
   HWND ui_;
   ActionWorker& worker_;
@@ -58,15 +60,9 @@ class InputService {
   PointerGuard guard_;
   std::map<HANDLE, GestureEngine> engines_;
   HANDLE guardOwner_ = nullptr;  // touchpad whose gesture is holding the cursor
-  struct Gesture {
-    uint64_t id = 0;
-    Action action = Action::None;
-    Edge edge = Edge::Left;
-    double travelMm = 0;      // continuous actions: total travel
-    double stepTravelMm = 0;  // stepped actions: travel not yet spent on a step
-    int net = 0;
-  } gesture_;
-  uint64_t nextGesture_ = 1;
+  GestureActions actions_;
+  bool watchingKeyboard_ = false;
+  double lastTypingMs_ = -1e18;
   ULONGLONG lastLivePost_ = 0;
   bool lastLiveEmpty_ = true;
   GestureEngine::State lastLiveState_ = GestureEngine::State::Idle;

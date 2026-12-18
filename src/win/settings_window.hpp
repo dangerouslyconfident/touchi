@@ -155,6 +155,8 @@ class SettingsWindow : private ui::Host {
   ui::Widget* padView_ = nullptr;
   ui::Card* tipsCard_ = nullptr;
   ui::Label* tips_ = nullptr;
+  ui::Card* typingCard_ = nullptr;
+  ui::Segmented* typingGuard_ = nullptr;
   ui::Segmented* edgeTabs_ = nullptr;
   ui::Label* actionCaption_ = nullptr;
   ui::TileGrid* actions_ = nullptr;

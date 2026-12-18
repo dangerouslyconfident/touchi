@@ -243,8 +243,8 @@ D2D1_SIZE_F popupSize(const PopupLook& look, const OsdInfo& info) {
   return {272, 48};
 }
 
-void drawPopup(ui::Canvas& c, const Rect& r, const PopupLook& look, const OsdInfo& info,
-               bool shadow) {
+void drawPopupFrame(ui::Canvas& c, const Rect& r, const PopupLook& look, const OsdInfo& info,
+                    bool shadow) {
   const D2D1_SIZE_F base = popupSize(look, info);
   const float s = r.w / base.width;
   const float radius = radiusFor(look.style, r.w, r.h);
@@ -252,6 +252,18 @@ void drawPopup(ui::Canvas& c, const Rect& r, const PopupLook& look, const OsdInf
   if (shadow) c.shadow(r, radius, kPopupShadow * s * 0.75f, 0.32f * (0.4f + 0.6f * look.opacity));
   c.fillRound(r, radius, ink.background);
   c.strokeRound(r, radius, ink.border, std::max(1.0f, s));
+}
+
+void drawPopup(ui::Canvas& c, const Rect& r, const PopupLook& look, const OsdInfo& info,
+               bool shadow) {
+  drawPopupFrame(c, r, look, info, shadow);
+  drawPopupContent(c, r, look, info);
+}
+
+void drawPopupContent(ui::Canvas& c, const Rect& r, const PopupLook& look, const OsdInfo& info) {
+  const D2D1_SIZE_F base = popupSize(look, info);
+  const float s = r.w / base.width;
+  const Ink ink = inkFor(look);
   switch (look.style) {
     case PopupStyle::Bar: drawBar(c, r, s, look, info, ink); break;
     case PopupStyle::Vertical: drawVertical(c, r, s, look, info, ink); break;

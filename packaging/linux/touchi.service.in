@@ -1,0 +1,15 @@
+# touchi as a systemd user service: starts with your desktop session.
+#   systemctl --user enable --now touchi
+[Unit]
+Description=touchi: edge gestures for the touchpad
+Documentation=https://github.com/dangerouslyconfident/touchi
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=@TOUCHI_BIN@
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

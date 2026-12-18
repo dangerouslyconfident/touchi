@@ -9,14 +9,18 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 endif()
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   add_compile_options(-Wall -Wextra)
+  # Lets release builds drop code nothing uses (see the link options below).
+  add_compile_options($<$<CONFIG:Release>:-ffunction-sections> $<$<CONFIG:Release>:-fdata-sections>)
 elseif(MSVC)
   add_compile_options(/W4 /utf-8)
 endif()
 
-# Platform-independent gesture engine and settings: no OS headers in here.
+# Platform-independent gesture engine, settings and Linux event parsing: no OS headers in here.
 add_library(touchi_core STATIC
   src/core/settings.cpp
-  src/core/gesture.cpp)
+  src/core/gesture.cpp
+  src/core/gesture_actions.cpp
+  src/core/mt_parser.cpp)
 target_include_directories(touchi_core PUBLIC src)
 
 enable_testing()
@@ -62,8 +66,11 @@ if(WIN32)
 
   if(MINGW)
     # wWinMain/wmain entry points, and a single self-contained .exe with no MinGW DLLs.
-    target_link_options(touchi PRIVATE -municode -static)
-    target_link_options(touchi-diag PRIVATE -municode -static)
+    # Release builds also leave out unused code and the symbol table: a smaller
+    # file that loads faster.
+    set(SLIM $<$<CONFIG:Release>:-s> $<$<CONFIG:Release>:-Wl,--gc-sections>)
+    target_link_options(touchi PRIVATE -municode -static ${SLIM})
+    target_link_options(touchi-diag PRIVATE -municode -static ${SLIM})
     target_link_options(gesture_tests PRIVATE -static)
   endif()
 
@@ -113,4 +120,27 @@ if(WIN32)
     message(STATUS "Inno Setup not found: the installer target is unavailable")
     add_custom_target(dist DEPENDS portable)
   endif()
+elseif(UNIX AND NOT APPLE)
+  # Linux: a background program that reads the touchpad through evdev and
+  # presses keys through a virtual keyboard. No dependencies beyond the kernel
+  # headers. See the README's Linux section.
+  add_executable(touchi
+    src/linux/main.cpp
+    src/linux/evdev_device.cpp
+    src/linux/virtual_keyboard.cpp)
+  target_link_libraries(touchi PRIVATE touchi_core)
+  target_compile_definitions(touchi PRIVATE TOUCHI_VERSION="${PROJECT_VERSION}")
+  target_link_options(touchi PRIVATE $<$<CONFIG:Release>:-Wl,--gc-sections>)
+
+  # Plays touches on a virtual touchpad, for the end-to-end test (tests/linux/e2e.sh).
+  add_executable(fake_input tests/linux/fake_input.cpp)
+
+  include(GNUInstallDirs)
+  install(TARGETS touchi RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+  # udev only reads rules from /etc and /usr/lib, whatever the install prefix.
+  set(TOUCHI_UDEV_RULES_DIR "/etc/udev/rules.d" CACHE PATH "Where the udev rule goes")
+  install(FILES packaging/linux/70-touchi.rules DESTINATION ${TOUCHI_UDEV_RULES_DIR})
+  set(TOUCHI_BIN "${CMAKE_INSTALL_FULL_BINDIR}/touchi")
+  configure_file(packaging/linux/touchi.service.in ${CMAKE_BINARY_DIR}/touchi.service @ONLY)
+  install(FILES ${CMAKE_BINARY_DIR}/touchi.service DESTINATION lib/systemd/user)
 endif()

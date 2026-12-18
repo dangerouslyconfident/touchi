@@ -27,6 +27,8 @@ namespace {
 constexpr wchar_t kMainClass[] = L"TouchiMain";
 constexpr UINT_PTR kSaveTimer = 1;
 constexpr UINT kSaveDelayMs = 400;  // sliders fire constantly: write the file once they settle
+constexpr UINT_PTR kTrimTimer = 2;
+constexpr UINT kTrimDelayMs = 3000;
 
 enum MenuCommand : UINT { kMenuSettings = 1, kMenuEnabled, kMenuQuit };
 
@@ -106,6 +108,7 @@ class App {
   bool setRunAsAdmin(bool on);
   bool setAutostartFromUi(bool on);
   void openSettingsFolder();
+  void trimMemoryLater();
   void showMenu(POINT at);
   void updateTray();
   const wchar_t* tooltip() const;
@@ -177,7 +180,10 @@ int App::run(HINSTANCE instance, const Options& options) {
 
   SettingsHooks hooks;
   hooks.changed = [this](const Settings& s) { changeSettings(s); };
-  hooks.openChanged = [this](bool open) { input_->setLiveView(open); };
+  hooks.openChanged = [this](bool open) {
+    input_->setLiveView(open);
+    if (!open) trimMemoryLater();
+  };
   hooks.previewPopup = [this](const OsdInfo& info) { osd_.show(info); };
   hooks.autostartEnabled = [] { return autostartEnabled(); };
   hooks.setAutostart = [this](bool on) { return setAutostartFromUi(on); };
@@ -198,6 +204,7 @@ int App::run(HINSTANCE instance, const Options& options) {
                  L"turn admin mode off in Settings > General.");
   }
   if (options.showSettings || (firstRun && !options.background)) openSettings(options.page);
+  else trimMemoryLater();
 
   MSG msg;
   while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
@@ -244,8 +251,8 @@ LRESULT App::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
       return 0;
 
     case WM_TOUCHI_OSD: {
-      std::unique_ptr<OsdInfo> info(reinterpret_cast<OsdInfo*>(lParam));
-      if (settings_.popup.show) osd_.show(*info);
+      OsdInfo info;
+      if (worker_->takeOsd(info) && settings_.popup.show) osd_.show(info);
       return 0;
     }
 
@@ -270,6 +277,12 @@ LRESULT App::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_TIMER:
       if (wParam == kSaveTimer) saveNow();
+      if (wParam == kTrimTimer) {
+        // touchi mostly waits in the background: hand back the memory that
+        // starting up or the settings window used. It returns if it's needed.
+        KillTimer(hwnd_, kTrimTimer);
+        if (!window_->isOpen()) SetProcessWorkingSetSize(GetCurrentProcess(), SIZE_MAX, SIZE_MAX);
+      }
       return 0;
 
     case WM_SETTINGCHANGE:
@@ -351,6 +364,8 @@ bool App::setAutostartFromUi(bool on) {
   const bool asAdmin = settings_.runAsAdmin && isElevated();
   return setAutostart(on, asAdmin) || (on && asAdmin && setAutostart(true, false));
 }
+
+void App::trimMemoryLater() { SetTimer(hwnd_, kTrimTimer, kTrimDelayMs, nullptr); }
 
 void App::openSettingsFolder() {
   const std::wstring args = L"/select,\"" + path_.wstring() + L"\"";

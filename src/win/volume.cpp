@@ -47,6 +47,10 @@ bool VolumeControl::set(double level, bool unmute) {
   return ok;
 }
 
+bool VolumeControl::setMute(bool muted) {
+  return endpoint_ && SUCCEEDED(endpoint_->SetMute(muted ? TRUE : FALSE, nullptr));
+}
+
 void VolumeControl::close() {
   if (endpoint_) endpoint_->Release();
   endpoint_ = nullptr;

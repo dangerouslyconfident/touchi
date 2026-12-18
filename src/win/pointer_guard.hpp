@@ -10,13 +10,17 @@ namespace touchi {
 // be an ordinary cursor move, the swallowed motion is given back so nothing is
 // lost.
 //
-// Install, update and the hook itself all run on the same thread, which must
-// pump messages promptly: Windows drops hooks that keep it waiting.
+// The hook is only installed while it's holding the cursor. The rest of the
+// time every mouse movement on the system goes straight past touchi, and a hook
+// Windows dropped for being slow is simply put back on the next edge touch.
+//
+// update and the hook itself run on the same thread, which must pump messages
+// promptly: Windows drops hooks that keep it waiting.
 class PointerGuard {
  public:
   ~PointerGuard();
-  bool install();
-  void uninstall();
+  // Checks that Windows allows the hook at all.
+  bool selfTest();
 
   // suppress: hold the cursor from now on. When suppression ends, release
   // decides whether the held-back motion is replayed or dropped.
@@ -26,6 +30,8 @@ class PointerGuard {
  private:
   static LRESULT CALLBACK hookProc(int code, WPARAM wParam, LPARAM lParam);
   static PointerGuard* instance_;
+  bool hook();
+  void unhook();
 
   HHOOK hook_ = nullptr;
   bool suppress_ = false;

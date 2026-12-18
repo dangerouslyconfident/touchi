@@ -1,5 +1,6 @@
 #include "core/gesture.hpp"
 
+#include <algorithm>
 #include <cmath>
 
 namespace touchi {
@@ -18,27 +19,55 @@ bool GestureEngine::inZone(Edge edge, const Contact& c, PadSize pad) const {
   return false;
 }
 
+bool GestureEngine::isPalm(const Contact& c) const {
+  return c.palm || std::find(palmIds_.begin(), palmIds_.end(), c.id) != palmIds_.end();
+}
+
 double GestureEngine::signedTravel(Edge edge, double dx, double dy) const {
   // Screen y grows downwards, so sliding up is negative dy.
   double travel = runsVertically(edge) ? -dy : dx;
   return settings_.edge(edge).invert ? -travel : travel;
 }
 
-const Contact* GestureEngine::tracked(const std::vector<Contact>& contacts) const {
+// Remembers palms until they lift: some touchpads flag a palm only in some
+// reports, and a contact that was a palm once shouldn't count as a finger.
+void GestureEngine::trackPalms(const std::vector<Contact>& contacts) {
+  std::erase_if(palmIds_, [&](uint32_t id) {
+    return std::none_of(contacts.begin(), contacts.end(),
+                        [id](const Contact& c) { return c.id == id; });
+  });
   for (const Contact& c : contacts)
-    if (c.id == id_) return &c;
-  return nullptr;
+    if (c.palm && std::find(palmIds_.begin(), palmIds_.end(), c.id) == palmIds_.end())
+      palmIds_.push_back(c.id);
+}
+
+bool GestureEngine::typedRecently(double nowMs) const {
+  const double guardMs = settings_.typingGuardSeconds * 1000;
+  return guardMs > 0 && nowMs - lastTypingMs_ < guardMs;
 }
 
 EngineResult GestureEngine::update(const std::vector<Contact>& contacts, bool buttonDown,
-                                   PadSize pad) {
+                                   PadSize pad, double nowMs) {
+  trackPalms(contacts);
+  fingers_.clear();
+  for (const Contact& c : contacts)
+    if (!isPalm(c)) fingers_.push_back(&c);
+  // The finger being followed: nullptr once it has lifted or turned out to be a palm.
+  const Contact* tracked = nullptr;
+  for (const Contact* c : fingers_)
+    if (c->id == id_) tracked = c;
+  const bool trackedIsPalm =
+      tracked == nullptr && std::any_of(contacts.begin(), contacts.end(),
+                                        [this](const Contact& c) { return c.id == id_; });
+  const State afterwards = fingers_.empty() ? State::Idle : State::Passthrough;
+
   EngineResult r;
   switch (state_) {
     case State::Idle: {
-      if (contacts.empty()) break;
+      if (fingers_.empty()) break;
       state_ = State::Passthrough;
-      if (contacts.size() != 1 || buttonDown || !settings_.enabled) break;
-      const Contact& c = contacts.front();
+      if (fingers_.size() != 1 || buttonDown || !settings_.enabled || typedRecently(nowMs)) break;
+      const Contact& c = *fingers_.front();
       candidates_ = 0;
       for (Edge e : kAllEdges)
         if (settings_.edge(e).action != Action::None && inZone(e, c, pad)) candidates_ |= bit(e);
@@ -47,17 +76,19 @@ EngineResult GestureEngine::update(const std::vector<Contact>& contacts, bool bu
       id_ = c.id;
       startX_ = lastX_ = c.x;
       startY_ = lastY_ = c.y;
+      landedMs_ = nowMs;
       break;
     }
 
     case State::Candidate: {
-      const Contact* c = tracked(contacts);
-      if (c == nullptr || contacts.size() != 1 || buttonDown) {
-        state_ = contacts.empty() ? State::Idle : State::Passthrough;
+      if (tracked == nullptr || fingers_.size() != 1 || buttonDown ||
+          nowMs - landedMs_ > tuning_.restMs) {
+        state_ = afterwards;
         r.releasePointer = true;
         break;
       }
-      const double dx = c->x - startX_, dy = c->y - startY_;
+      if (nowMs - landedMs_ < tuning_.settleMs) break;
+      const double dx = tracked->x - startX_, dy = tracked->y - startY_;
       if (std::hypot(dx, dy) < tuning_.commitMm) break;
 
       // In a corner two edges compete: the one the finger slides along wins.
@@ -82,27 +113,31 @@ EngineResult GestureEngine::update(const std::vector<Contact>& contacts, bool bu
       r.events.push_back({GestureEvent::Type::Begin, edge_, 0});
       // The travel spent deciding counts, so the gesture responds at once.
       r.events.push_back({GestureEvent::Type::Move, edge_, signedTravel(edge_, dx, dy)});
-      lastX_ = c->x;
-      lastY_ = c->y;
+      lastX_ = tracked->x;
+      lastY_ = tracked->y;
       break;
     }
 
     case State::Active: {
-      const Contact* c = tracked(contacts);
-      if (c == nullptr || contacts.size() != 1 || buttonDown) {
-        r.events.push_back({GestureEvent::Type::End, edge_, 0});
-        state_ = contacts.empty() ? State::Idle : State::Passthrough;
+      if (trackedIsPalm) {
+        r.events.push_back({GestureEvent::Type::Cancel, edge_, 0});
+        state_ = afterwards;
         break;
       }
-      const double travel = signedTravel(edge_, c->x - lastX_, c->y - lastY_);
-      lastX_ = c->x;
-      lastY_ = c->y;
+      if (tracked == nullptr || fingers_.size() != 1 || buttonDown) {
+        r.events.push_back({GestureEvent::Type::End, edge_, 0});
+        state_ = afterwards;
+        break;
+      }
+      const double travel = signedTravel(edge_, tracked->x - lastX_, tracked->y - lastY_);
+      lastX_ = tracked->x;
+      lastY_ = tracked->y;
       if (travel != 0) r.events.push_back({GestureEvent::Type::Move, edge_, travel});
       break;
     }
 
     case State::Passthrough:
-      if (contacts.empty()) state_ = State::Idle;
+      if (fingers_.empty()) state_ = State::Idle;
       break;
   }
   r.suppressPointer = state_ == State::Candidate || state_ == State::Active;
@@ -114,6 +149,7 @@ EngineResult GestureEngine::reset() {
   if (state_ == State::Active) r.events.push_back({GestureEvent::Type::End, edge_, 0});
   if (state_ == State::Candidate) r.releasePointer = true;
   state_ = State::Idle;
+  palmIds_.clear();
   return r;
 }
 

@@ -134,6 +134,8 @@ void applyGeneralKey(Settings& s, std::string_view key, std::string_view value) 
   if (key == "enabled") parseBool(value, s.enabled);
   else if (key == "theme") parseId(value, kAppearanceIds, s.theme);
   else if (key == "run_as_admin") parseBool(value, s.runAsAdmin);
+  else if (key == "ignore_after_typing_seconds")
+    parseNumber(value, kMinTypingGuard, kMaxTypingGuard, s.typingGuardSeconds);
   else if (key == "show_osd") parseBool(value, s.popup.show);  // before [popup] existed
 }
 
@@ -210,6 +212,8 @@ std::string serializeSettings(const Settings& s) {
          "# hand edits are fine while the app is closed.\n"
          "#\n"
          "# theme: auto (follow Windows), light, dark\n"
+         "# ignore_after_typing_seconds: swipes starting this soon after typing are\n"
+         "#   ignored, so a palm resting on the touchpad doesn't trigger them (0 = off)\n"
          "# action: none, volume, brightness, seek, tracks, zoom, tabs, keys\n"
          "# zone_mm: how far in from the edge a swipe may start\n"
          "# full_swipe_percent: volume/brightness change for a swipe along the whole edge\n"
@@ -223,6 +227,7 @@ std::string serializeSettings(const Settings& s) {
   out << "enabled = " << boolText(s.enabled) << "\n";
   out << "theme = " << appearanceId(s.theme) << "\n";
   out << "run_as_admin = " << boolText(s.runAsAdmin) << "\n";
+  out << "ignore_after_typing_seconds = " << formatNumber(s.typingGuardSeconds) << "\n";
 
   const PopupSettings& p = s.popup;
   out << "\n[popup]\n";

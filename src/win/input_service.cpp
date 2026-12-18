@@ -6,6 +6,22 @@
 #include "win/app_messages.hpp"
 
 namespace touchi {
+namespace {
+
+// A steady millisecond clock with sub-millisecond resolution (GetTickCount64
+// only moves every 15.6 ms, too coarse for the gesture engine's timings).
+double nowMs() {
+  static const double msPerTick = [] {
+    LARGE_INTEGER f;
+    QueryPerformanceFrequency(&f);
+    return 1000.0 / static_cast<double>(f.QuadPart);
+  }();
+  LARGE_INTEGER t;
+  QueryPerformanceCounter(&t);
+  return static_cast<double>(t.QuadPart) * msPerTick;
+}
+
+}  // namespace
 
 InputService::InputService(HWND ui, ActionWorker& worker) : ui_(ui), worker_(worker) {}
 
@@ -50,7 +66,7 @@ void InputService::run(Settings initial) {
   RegisterClassExW(&wc);
   HWND hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, L"", WS_POPUP, 0, 0, 0, 0,
                               nullptr, nullptr, instance, this);
-  const bool ok = hwnd && TouchpadReader::registerWindow(hwnd) && guard_.install();
+  const bool ok = hwnd && TouchpadReader::registerWindow(hwnd) && guard_.selfTest();
   hwnd_ = hwnd;
   {
     std::lock_guard lock(startMutex_);
@@ -63,13 +79,22 @@ void InputService::run(Settings initial) {
     return;
   }
 
+  watchKeyboard();
   announcePad();
   MSG msg;
   while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
     TranslateMessage(&msg);
     DispatchMessageW(&msg);
   }
-  guard_.uninstall();
+  guard_.update(false, true);
+}
+
+// Key presses are only needed for the typing guard: listen only while it's on.
+void InputService::watchKeyboard() {
+  const bool want = settings_.enabled && settings_.typingGuardSeconds > 0;
+  HWND hwnd = hwnd_.load();
+  if (want == watchingKeyboard_ || !hwnd) return;
+  if (TouchpadReader::watchKeyboard(hwnd, want) || !want) watchingKeyboard_ = want;
 }
 
 LRESULT CALLBACK InputService::wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -83,12 +108,16 @@ LRESULT CALLBACK InputService::wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
 
 LRESULT InputService::handle(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
   switch (msg) {
-    case WM_INPUT:
-      reader_.onRawInput(reinterpret_cast<HRAWINPUT>(lParam),
-                         [this](const TouchpadInfo& pad, const TouchFrame& frame) {
-                           onFrame(pad, frame);
-                         });
+    case WM_INPUT: {
+      const auto input = reader_.onRawInput(
+          reinterpret_cast<HRAWINPUT>(lParam),
+          [this](const TouchpadInfo& pad, const TouchFrame& frame) { onFrame(pad, frame); });
+      if (input == TouchpadReader::Input::KeyPress) {
+        lastTypingMs_ = nowMs();
+        for (auto& [device, engine] : engines_) engine.noteTyping(lastTypingMs_);
+      }
       break;  // DefWindowProc must still see WM_INPUT to clean up
+    }
 
     case WM_INPUT_DEVICE_CHANGE: {
       HANDLE device = reinterpret_cast<HANDLE>(lParam);
@@ -111,6 +140,7 @@ LRESULT InputService::handle(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
       std::unique_ptr<Settings> s(reinterpret_cast<Settings*>(lParam));
       settings_ = *s;
       for (auto& [device, engine] : engines_) engine.setSettings(settings_);
+      watchKeyboard();
       return 0;
     }
 
@@ -128,8 +158,11 @@ LRESULT InputService::handle(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 void InputService::onFrame(const TouchpadInfo& pad, const TouchFrame& frame) {
   auto [it, inserted] = engines_.try_emplace(pad.handle);
   GestureEngine& engine = it->second;
-  if (inserted) engine.setSettings(settings_);
-  apply(engine.update(frame.contacts, frame.button, pad.size), pad);
+  if (inserted) {
+    engine.setSettings(settings_);
+    engine.noteTyping(lastTypingMs_);
+  }
+  apply(engine.update(frame.contacts, frame.button, pad.size, nowMs()), pad);
   if (live_) postLive(pad, frame, engine);
 }
 
@@ -143,52 +176,29 @@ void InputService::apply(const EngineResult& result, const TouchpadInfo& pad) {
 }
 
 void InputService::onEvent(const GestureEvent& event, const TouchpadInfo& pad) {
-  const EdgeSettings& edge = settings_.edge(event.edge);
-  switch (event.type) {
-    case GestureEvent::Type::Begin: {
-      gesture_ = {};
-      gesture_.id = nextGesture_++;
-      gesture_.action = edge.action;
-      gesture_.edge = event.edge;
-      if (isContinuous(edge.action)) {
-        POINT cursor{};
-        GetCursorPos(&cursor);  // picks which display's brightness to change
-        worker_.beginLevel(gesture_.id, edge.action, event.edge, cursor);
-      }
+  ActionCommand c;
+  if (!actions_.onEvent(event, settings_, pad.size, c)) return;
+  switch (c.kind) {
+    case ActionCommand::Kind::BeginLevel: {
+      POINT cursor{};
+      GetCursorPos(&cursor);  // picks which display's brightness to change
+      worker_.beginLevel(c.gesture, c.action, c.edge, cursor);
       break;
     }
-
-    case GestureEvent::Type::Move: {
-      if (gesture_.id == 0 || gesture_.action == Action::None) break;
-      if (isContinuous(gesture_.action)) {
-        const double edgeLength = runsVertically(event.edge) ? pad.size.height : pad.size.width;
-        gesture_.travelMm += event.travelMm;
-        worker_.updateLevel(gesture_.id,
-                            gesture_.travelMm / edgeLength * edge.fullSwipePercent / 100.0);
-      } else {
-        gesture_.stepTravelMm += event.travelMm;
-        int steps = 0;
-        while (gesture_.stepTravelMm >= edge.stepMm) {
-          ++steps;
-          gesture_.stepTravelMm -= edge.stepMm;
-        }
-        while (gesture_.stepTravelMm <= -edge.stepMm) {
-          --steps;
-          gesture_.stepTravelMm += edge.stepMm;
-        }
-        if (steps != 0) {
-          gesture_.net += steps;
-          worker_.step(gesture_.action, gesture_.edge, steps, gesture_.net, edge.keyForward,
-                       edge.keyBackward);
-        }
-      }
+    case ActionCommand::Kind::Level:
+      worker_.updateLevel(c.gesture, c.change);
+      break;
+    case ActionCommand::Kind::EndLevel:
+      worker_.endLevel(c.gesture);
+      break;
+    case ActionCommand::Kind::CancelLevel:
+      worker_.cancelLevel(c.gesture);
+      break;
+    case ActionCommand::Kind::Step: {
+      const EdgeSettings& edge = settings_.edge(c.edge);
+      worker_.step(c.action, c.edge, c.steps, c.net, edge.keyForward, edge.keyBackward);
       break;
     }
-
-    case GestureEvent::Type::End:
-      if (isContinuous(gesture_.action)) worker_.endLevel(gesture_.id);
-      gesture_ = {};
-      break;
   }
 }
 
@@ -219,6 +229,7 @@ void InputService::postLive(const TouchpadInfo& pad, const TouchFrame& frame,
   auto live = std::make_unique<LiveFrame>();
   live->size = pad.size;
   live->contacts = frame.contacts;
+  for (Contact& c : live->contacts) c.palm = engine.isPalm(c);  // including palms seen earlier
   live->candidate = engine.state() == GestureEngine::State::Candidate;
   live->active = engine.state() == GestureEngine::State::Active;
   live->edge = engine.activeEdge();

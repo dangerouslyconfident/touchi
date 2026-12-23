@@ -17,7 +17,8 @@ inline constexpr uint16_t kEvSyn = 0x00, kEvKey = 0x01, kEvAbs = 0x03;
 inline constexpr uint16_t kSynReport = 0, kSynDropped = 3;
 inline constexpr uint16_t kBtnLeft = 0x110, kBtnRight = 0x111, kBtnMiddle = 0x112;
 inline constexpr uint16_t kAbsMtSlot = 0x2f, kAbsMtPositionX = 0x35, kAbsMtPositionY = 0x36,
-                          kAbsMtToolType = 0x37, kAbsMtTrackingId = 0x39;
+                          kAbsMtToolType = 0x37, kAbsMtTrackingId = 0x39,
+                          kAbsMtTouchMajor = 0x30;
 inline constexpr int32_t kMtToolPalm = 2;
 
 struct Axis {
@@ -28,9 +29,10 @@ struct Axis {
 
 class MtParser {
  public:
-  // From the device's absinfo: the X/Y axes, how many slots, and the slot
-  // that is current when reading starts.
-  void configure(Axis x, Axis y, int slots, int currentSlot = 0);
+  // From the device's absinfo: the X/Y axes, how many slots, the slot that is
+  // current when reading starts and, if the device has one, the contact size
+  // axis (ABS_MT_TOUCH_MAJOR), which lets big contacts count as palms.
+  void configure(Axis x, Axis y, int slots, int currentSlot = 0, Axis major = {});
   PadSize size() const { return size_; }
   bool sizeMeasured() const { return measured_; }
 
@@ -42,7 +44,7 @@ class MtParser {
   // True for the frame that ends an overflow (SYN_DROPPED): events were lost,
   // so call setSlot() for every slot with the device's current state.
   bool needsResync() const { return resync_; }
-  void setSlot(int slot, int32_t trackingId, int32_t x, int32_t y, bool palm);
+  void setSlot(int slot, int32_t trackingId, int32_t x, int32_t y, bool palm, int32_t major = 0);
   void setButton(bool down) { buttons_ = down ? 1 : 0; }
   void setCurrentSlot(int slot) { current_ = slot; }
   // After setSlot()/setButton(): makes contacts() describe the new state.
@@ -53,11 +55,13 @@ class MtParser {
     int32_t trackingId = -1;  // -1: nothing touching
     int32_t x = 0, y = 0;
     bool palm = false;
+    int32_t major = 0;
   };
   Slot* slot();
   void buildFrame();
 
   Axis x_, y_;
+  double majorPerMm_ = 0;  // contact size units per mm; 0 = sizes unknown
   PadSize size_{105, 70};
   bool measured_ = false;
   std::vector<Slot> slots_;

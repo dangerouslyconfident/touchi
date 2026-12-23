@@ -199,8 +199,11 @@ wchar_t actionGlyph(Action a) {
     case Action::Seek: return 0xEB9D;
     case Action::Tracks: return 0xE893;
     case Action::Zoom: return 0xE8A3;
-    case Action::Tabs: return 0xE7C4;
+    case Action::Tabs: return 0xE737;
     case Action::Keys: return 0xE765;
+    case Action::Scroll: return 0xE8CB;
+    case Action::Desktops: return 0xE7C4;
+    case Action::Apps: return 0xE8AB;
   }
   return L' ';
 }

@@ -11,6 +11,7 @@
 
 #include "core/gesture.hpp"
 #include "core/gesture_actions.hpp"
+#include "win/foreground.hpp"
 #include "win/pointer_guard.hpp"
 #include "win/touchpad.hpp"
 
@@ -33,14 +34,21 @@ class InputService {
   void setLiveView(bool on) { live_ = on; }
 
  private:
+  struct Pad {
+    GestureEngine engine;
+    const EdgeSet* edges = nullptr;  // in settings_: the main edges or an app profile's
+  };
+
   static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
   LRESULT handle(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
   void run(Settings initial);
-  void onFrame(const TouchpadInfo& pad, const TouchFrame& frame);
-  void apply(const EngineResult& result, const TouchpadInfo& pad);
-  void onEvent(const GestureEvent& event, const TouchpadInfo& pad);
+  void onFrame(const TouchpadInfo& info, const TouchFrame& frame);
+  void pickEdges(Pad& pad);
+  void prepare(const Pad& pad);
+  void apply(const EngineResult& result, const TouchpadInfo& info, Pad& pad);
+  void onEvent(const GestureEvent& event, const TouchpadInfo& info, Pad& pad);
   void announcePad();
-  void postLive(const TouchpadInfo& pad, const TouchFrame& frame, const GestureEngine& engine);
+  void postLive(const TouchpadInfo& info, const TouchFrame& frame, const GestureEngine& engine);
   void watchKeyboard();
 
   HWND ui_;
@@ -58,9 +66,10 @@ class InputService {
   Settings settings_;
   TouchpadReader reader_;
   PointerGuard guard_;
-  std::map<HANDLE, GestureEngine> engines_;
+  std::map<HANDLE, Pad> pads_;
   HANDLE guardOwner_ = nullptr;  // touchpad whose gesture is holding the cursor
   GestureActions actions_;
+  ForegroundApp foreground_;
   bool watchingKeyboard_ = false;
   double lastTypingMs_ = -1e18;
   ULONGLONG lastLivePost_ = 0;

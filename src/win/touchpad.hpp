@@ -23,6 +23,8 @@ struct TouchpadInfo {
   int fingerSlots = 0;        // contacts per report
   bool hasConfidence = false; // device flags palms
   bool hasContactCount = false;
+  bool hasContactSize = false; // reports each contact's width and height
+  bool fastPath = false;       // reports are read directly, not through HidP (see touchpad.cpp)
 };
 
 struct TouchFrame {
@@ -55,9 +57,15 @@ class TouchpadReader {
   Input onRawInput(HRAWINPUT input, const FrameHandler& handler);
   void forget(HANDLE device);
 
+  // Times reading `frames` made-up one-finger reports through HidP and directly,
+  // in nanoseconds per report. False if the device has no direct path.
+  bool benchmark(HANDLE device, int frames, double& hidpNs, double& fastNs);
+
  private:
   struct Device;
   Device* device(HANDLE handle);
+  void decode(Device& device, BYTE* report, ULONG size, const FrameHandler& handler,
+              bool forceHidP);
 
   std::map<HANDLE, std::unique_ptr<Device>> devices_;
   std::vector<BYTE> buffer_;

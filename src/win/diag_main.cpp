@@ -2,6 +2,7 @@
 //
 //   touchi-diag              what touchpads, displays and audio this machine has
 //   touchi-diag live [secs]  print touchpad contacts and the gestures they make
+//   touchi-diag bench        time report reading, the engine, app lookup, volume, brightness
 //   touchi-diag osd <kind> [value] [style] [position] [theme] [size%]
 //                       show the popup for a few seconds
 //                       kind: brightness, volume, mute, seek, zoom, none
@@ -13,7 +14,9 @@
 //                       is shown, saved or changed), run the steps and save snapshots:
 //                       theme:<auto|light|dark>  page:<edges|popup|general|about>
 //                       click:<x>,<y> (DIPs)  key:<vk>  wait:<ms>
-//                       finger:<x>,<y>[,candidate|active|palm[,<edge>]] (mm)  shot:<name>
+//                       finger:<x>,<y>[,candidate|active|palm|resting[,<edge>]] (mm)  shot:<name>
+//                       app:<exe>[,<top edge action>] (adds an app profile and shows it)
+//                       wheel:<notches> (scrolls the page; negative is down)|active|palm[,<edge>]] (mm)  shot:<name>
 //                       frame:<name> (a snapshot without waiting for animations)
 #include <windows.h>
 #include <objbase.h>
@@ -30,6 +33,7 @@
 #include "core/gesture.hpp"
 #include "win/autostart.hpp"
 #include "win/brightness.hpp"
+#include "win/foreground.hpp"
 #include "win/gdiplus_inc.hpp"
 #include "win/osd.hpp"
 #include "win/popup_render.hpp"
@@ -70,9 +74,10 @@ int info() {
     std::printf("    size        %.1f x %.1f mm (%s)\n", pad->size.width, pad->size.height,
                 pad->sizeMeasured ? "reported by the device" : "estimated");
     std::printf("    resolution  %ld x %ld units\n", pad->logicalWidth, pad->logicalHeight);
-    std::printf("    fingers     %d per report, palm flag %s, contact count %s\n",
+    std::printf("    fingers     %d per report, palm flag %s, contact count %s, contact size %s\n",
                 pad->fingerSlots, pad->hasConfidence ? "yes" : "no",
-                pad->hasContactCount ? "yes" : "no");
+                pad->hasContactCount ? "yes" : "no", pad->hasContactSize ? "yes" : "no");
+    std::printf("    reading     %s\n", pad->fastPath ? "direct (checked against HidP)" : "through HidP");
     std::printf("    path        %s\n", narrow(pad->path).c_str());
   }
   if (found == 0) std::printf("  No precision touchpad found.\n");
@@ -144,16 +149,19 @@ LRESULT CALLBACK liveProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           // Print when the contact count changes, then every 10th frame.
           if (f.contacts.size() != state->lastCount || state->frames % 10 == 0) {
             std::printf("%2zu contact(s)%s", f.contacts.size(), f.button ? " [click]" : "");
-            for (const Contact& c : f.contacts)
-              std::printf("  #%u (%.1f, %.1f)%s", c.id, c.x, c.y,
-                          state->engine.isPalm(c) ? " palm" : "");
+            for (const Contact& c : f.contacts) {
+              std::printf("  #%u (%.1f, %.1f)", c.id, c.x, c.y);
+              if (c.sizeMm > 0) std::printf(" %.0fmm", c.sizeMm);
+              if (state->engine.isPalm(c)) std::printf(" palm");
+              if (state->engine.isResting(c)) std::printf(" resting");
+            }
             std::printf("\n");
             state->lastCount = f.contacts.size();
           }
           static const char* kTypes[] = {"BEGIN", "move", "END", "CANCEL"};
           for (const GestureEvent& e : r.events)
-            std::printf("    %-6s %-11s %+.1f mm\n", kTypes[static_cast<int>(e.type)],
-                        edgeName(e.edge), e.travelMm);
+            std::printf("    %-6s %-11s %+.2f mm  %.0f mm/s\n", kTypes[static_cast<int>(e.type)],
+                        edgeName(e.edge), e.travelMm, e.speedMmS);
           if (r.releasePointer) std::printf("    (not an edge gesture: cursor released)\n");
           std::fflush(stdout);
         });
@@ -395,11 +403,26 @@ int uiTest(const std::wstring& prefix, int argc, wchar_t** argv) {
       wchar_t state[32] = L"", edge[32] = L"";
       swscanf(arg.c_str(), L"%lf,%lf,%31l[a-z],%31l[a-z]", &x, &y, state, edge);
       frame.contacts.push_back({1, x, y, wcscmp(state, L"palm") == 0});
+      frame.resting.push_back(wcscmp(state, L"resting") == 0);
       frame.candidate = wcscmp(state, L"candidate") == 0;
       frame.active = wcscmp(state, L"active") == 0;
       for (Edge e : kAllEdges)
         if (widen(edgeId(e)) == edge) frame.edge = e;
       window.setLiveFrame(frame);
+    } else if (verb == L"app") {  // app:<exe>[,<action on the top edge>]: adds a profile and shows it
+      const size_t comma = arg.find(L',');
+      AppProfile app;
+      app.exe = exeKey(narrow(arg.substr(0, comma)));
+      app.name = app.exe == "vlc.exe" ? "VLC media player" : app.exe;
+      app.edges = settings.edges;
+      if (comma != std::wstring::npos) parseAction(narrow(arg.substr(comma + 1)), app.edge(Edge::Top).action);
+      settings.apps.push_back(app);
+      window.setSettings(settings);
+      window.showProfile(static_cast<int>(settings.apps.size()) - 1);
+    } else if (verb == L"wheel") {  // wheel:<notches>, negative scrolls down
+      const POINT inside = {400, 400};
+      SendMessageW(window.hwnd(), WM_MOUSEWHEEL, MAKEWPARAM(0, _wtoi(arg.c_str()) * WHEEL_DELTA),
+                   MAKELPARAM(inside.x, inside.y));
     } else if (verb == L"shot" || verb == L"frame") {
       if (verb == L"shot") pump(250);  // let animations finish; a frame catches them midway
       const std::wstring path = prefix + L"-" + arg + L".png";
@@ -562,6 +585,98 @@ int installerArt(const std::wstring& dir) {
   return ok ? 0 : 1;
 }
 
+// Times the hot paths: reading touchpad reports, the gesture engine, finding
+// the app in front, and opening the volume and brightness controls.
+int bench() {
+  auto msSince = [](double start) { return steadyMs() - start; };
+  std::printf("Touchpad reports\n");
+  TouchpadReader reader;
+  bool anyPad = false;
+  for (HANDLE device : TouchpadReader::findTouchpads()) {
+    const TouchpadInfo* pad = reader.info(device);
+    if (!pad) continue;
+    anyPad = true;
+    double hidp = 0, fast = 0;
+    reader.benchmark(device, 2000, hidp, fast);  // warm up
+    if (reader.benchmark(device, 200000, hidp, fast))
+      std::printf("  %s: %.0f ns per report through HidP, %.0f ns direct (%.1fx faster)\n",
+                  narrow(pad->name).c_str(), hidp, fast, hidp / fast);
+    else
+      std::printf("  %s: read through HidP only\n", narrow(pad->name).c_str());
+  }
+  if (!anyPad) std::printf("  no precision touchpad\n");
+
+  std::printf("\nGesture engine\n");
+  {
+    GestureEngine engine;
+    engine.setSettings(Settings::defaults());
+    const PadSize size{110, 70};
+    std::vector<Contact> contacts(1);
+    const int frames = 1000000;
+    double now = 0;
+    const double start = steadyMs();
+    for (int i = 0; i < frames; ++i) {
+      const int t = i % 100;  // land on the right edge, swipe up, lift
+      now += 8;
+      if (t == 99) contacts.clear();
+      else contacts.assign(1, {static_cast<uint32_t>(i / 100), 107, 65.0 - t * 0.6});
+      engine.update(contacts, false, size, now);
+    }
+    std::printf("  %.0f ns per frame (a swipe a second at 125 Hz is %.4f%% of one core)\n",
+                msSince(start) * 1e6 / frames, msSince(start) * 1e6 / frames * 125 / 1e7);
+  }
+
+  std::printf("\nApp in front\n");
+  {
+    ForegroundApp app;
+    double start = steadyMs();
+    const std::string exe = app.exe();
+    const double first = msSince(start);
+    start = steadyMs();
+    for (int i = 0; i < 10000; ++i) app.exe();
+    std::printf("  %s: %.0f us to look up, %.2f us when unchanged\n", exe.c_str(), first * 1000,
+                msSince(start) * 1000 / 10000);
+  }
+
+  CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+  CoInitializeSecurity(nullptr, -1, nullptr, nullptr, RPC_C_AUTHN_LEVEL_DEFAULT,
+                       RPC_C_IMP_LEVEL_IMPERSONATE, nullptr, EOAC_NONE, nullptr);
+  {
+    std::printf("\nVolume\n");
+    VolumeControl volume;
+    double level = 0;
+    bool muted = false;
+    double start = steadyMs();
+    const bool ok = volume.open(level, muted);
+    std::printf("  open %.2f ms", msSince(start));
+    if (ok) {
+      start = steadyMs();
+      for (int i = 0; i < 100; ++i) volume.read(level, muted);
+      std::printf(", read again %.1f us", msSince(start) * 1000 / 100);
+    }
+    std::printf("\n");
+
+    std::printf("\nBrightness\n");
+    BrightnessControl brightness;
+    POINT cursor{};
+    GetCursorPos(&cursor);
+    for (int round = 0; round < 2; ++round) {
+      start = steadyMs();
+      const bool opened = brightness.open(cursor, level);
+      std::printf("  open (%s) %.1f ms", round == 0 ? "first" : "again", msSince(start));
+      if (opened) {
+        start = steadyMs();
+        brightness.set(level + 0.011);  // a hair brighter, then back
+        brightness.set(level);
+        std::printf(", set %.1f ms", msSince(start) / 2);
+      }
+      std::printf("\n");
+    }
+  }
+  CoUninitialize();
+  return 0;
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -575,6 +690,7 @@ int wmain(int argc, wchar_t** argv) {
   if (command == L"popups" && argc > 2) return popupSheet(argv[2]);
   if (command == L"installer-art" && argc > 2) return installerArt(argv[2]);
   if (command == L"task-test") return taskTest();
+  if (command == L"bench") return bench();
   if (command == L"ui" && argc > 2) return uiTest(argv[2], argc, argv);
   std::printf(
       "usage: touchi-diag [info | live [seconds] | icon <file.ico> |\n"

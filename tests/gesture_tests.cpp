@@ -1,5 +1,6 @@
 // Tests for the platform-independent code: gesture engine, gesture actions,
 // settings parser and the Linux multitouch parser.
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <functional>
@@ -206,7 +207,8 @@ void testRestingFingerLetsGo() {
   CHECK(d.engine.state() == GestureEngine::State::Candidate);
   CHECK(d.suppress);
   for (int i = 0; i < 40; ++i) d.frame({{1, 117, 40}});  // past 600 ms: it's resting
-  CHECK(d.engine.state() == GestureEngine::State::Passthrough);
+  CHECK(d.engine.isResting({1, 117, 40}));  // and no longer counts as a finger at all
+  CHECK(d.engine.state() == GestureEngine::State::Idle);
   CHECK(!d.suppress);
   CHECK(d.released);
   d.slide(117, 40, 117, 10);  // sliding now is too late: still the same touch
@@ -287,6 +289,183 @@ void testTypingGuard() {
   CHECK(e.count(GestureEvent::Type::Begin) == 1);
 }
 
+void testJitterDoesntNudgeTheLevel() {
+  Driver d;
+  d.slide(117, 60, 117, 40);
+  CHECK(d.engine.state() == GestureEngine::State::Active);
+  const size_t before = d.events.size();
+  for (int i = 0; i < 30; ++i) d.frame({{1, 117 + 0.1 * (i % 3), 40 + 0.2 * (i % 2)}});
+  CHECK(d.events.size() == before);  // a finger holding still, as the sensor sees it
+  d.slide(117, 40, 117, 45, 1, 10);  // a real move back down
+  CHECK(d.events.size() > before);
+  CHECK(std::fabs(d.travel() - (20 - 5 + 2 * 0.25)) < 1e-6);  // the dead band, once
+  d.lift();
+  CHECK(d.count(GestureEvent::Type::End) == 1);
+}
+
+void testSpeedIsMeasured() {
+  Driver d;
+  d.slide(117, 70, 117, 10, 1, 30);  // 60 mm in 240 ms: 250 mm/s
+  double speed = 0;
+  for (const GestureEvent& e : d.events)
+    if (e.type == GestureEvent::Type::Move) speed = e.speedMmS;
+  CHECK(speed > 200 && speed < 300);
+  Driver slow;
+  slow.slide(117, 60, 117, 50, 1, 60);  // 10 mm in 480 ms: about 21 mm/s
+  for (const GestureEvent& e : slow.events)
+    if (e.type == GestureEvent::Type::Move) speed = e.speedMmS;
+  CHECK(speed > 12 && speed < 32);
+}
+
+void testRestingThumbDoesntBlockASwipe() {
+  Driver d;
+  const Contact thumb{7, 60, 72};
+  for (int i = 0; i < 60; ++i) d.frame({thumb});  // parked for 480 ms
+  CHECK(d.engine.isResting(thumb));
+  CHECK(d.engine.state() == GestureEngine::State::Idle);
+  for (int i = 0; i <= 20; ++i) d.frame({thumb, {1, 117, 60.0 - i * 2}});
+  CHECK(d.count(GestureEvent::Type::Begin) == 1);
+  CHECK(d.allOnEdge(Edge::Right));
+  // The thumb moves off: now there are two fingers, so the swipe ends.
+  d.frame({{7, 66, 70}, {1, 117, 18}});
+  CHECK(d.count(GestureEvent::Type::End) == 1);
+}
+
+void testFreshThumbStillBlocks() {
+  Driver d;
+  const Contact thumb{7, 60, 72};
+  for (int i = 0; i < 10; ++i) d.frame({thumb});  // only 80 ms: could be a second finger
+  for (int i = 0; i <= 20; ++i) d.frame({thumb, {1, 117, 60.0 - i * 2}});
+  CHECK(d.events.empty());
+}
+
+void testWokenRestingTouchDoesntSwipe() {
+  Settings s = Settings::defaults();
+  s.edge(Edge::Bottom).action = Action::Tabs;
+  Driver d(s);
+  for (int i = 0; i < 100; ++i) d.frame({{3, 40, 73}});  // a thumb on the bottom strip
+  d.slide(40, 73, 100, 73, 3);  // then slides along it: not a swipe, it never just landed
+  CHECK(d.events.empty());
+}
+
+void testBigContactIsAPalm() {
+  Driver d;
+  for (int i = 0; i <= 20; ++i) d.frame({{1, 117, 60.0 - i * 2, false, 32}});
+  CHECK(d.events.empty());
+  CHECK(!d.suppress);
+  Driver finger;
+  for (int i = 0; i <= 20; ++i) finger.frame({{1, 117, 60.0 - i * 2, false, 9}});
+  CHECK(finger.count(GestureEvent::Type::Begin) == 1);
+  Driver flattens;  // a finger that becomes a palm halfway
+  for (int i = 0; i <= 20; ++i) flattens.frame({{1, 117, 60.0 - i * 2, false, i < 12 ? 9.0 : 30.0}});
+  CHECK(flattens.count(GestureEvent::Type::Cancel) == 1);
+}
+
+void testCandidateStartedOnce() {
+  GestureEngine engine;
+  engine.setSettings(Settings::defaults());
+  int started = 0;
+  double now = 0;
+  for (int i = 0; i < 10; ++i) {
+    now += 8;
+    started += engine.update({{1, 117, 40.0 - i}}, false, kPad, now).candidateStarted;
+  }
+  CHECK(started == 1);
+}
+
+void testSetEdgesSwitchesProfile() {
+  Driver d;
+  EdgeSet edges = Settings::defaults().edges;
+  edges[static_cast<int>(Edge::Right)].action = Action::None;
+  d.engine.setEdges(edges);
+  d.slide(117, 60, 117, 20);
+  CHECK(d.events.empty());
+  CHECK(d.engine.settings().typingGuardSeconds == 0.5);  // the rest stays
+}
+
+// Throws random touches at the engine and checks it never loses track:
+// gestures open and close in pairs, the pointer is never held with nothing on
+// the pad, and the commands stay balanced.
+void testRandomTouchesStayConsistent() {
+  uint64_t seed = 0x9E3779B97F4A7C15ull;
+  auto next = [&] {
+    seed ^= seed << 13;
+    seed ^= seed >> 7;
+    seed ^= seed << 17;
+    return seed;
+  };
+  auto uniform = [&](double lo, double hi) { return lo + (hi - lo) * (next() % 100000) / 1e5; };
+  bool paired = true, held = true, idle = true, finite = true, levels = true, steps = true;
+  for (int run = 0; run < 400; ++run) {
+    Settings s = Settings::defaults();
+    for (Edge e : kAllEdges) {
+      s.edge(e).action = static_cast<Action>(next() % kActionCount);
+      s.edge(e).invert = next() % 2;
+      s.edge(e).speedSensitive = next() % 2;
+      s.edge(e).zoneMm = uniform(kMinZoneMm, kMaxZoneMm);
+    }
+    s.typingGuardSeconds = next() % 3 == 0 ? 0.5 : 0;
+    GestureEngine engine;
+    engine.setSettings(s);
+    GestureActions actions;
+    std::vector<Contact> contacts;
+    uint32_t nextId = 1;
+    double now = 0;
+    bool open = false, levelOpen = false;
+    for (int f = 0; f < 300; ++f) {
+      now += uniform(3, 20);
+      if (next() % 9 == 0) engine.noteTyping(now);
+      if (contacts.size() < 3 && next() % 12 == 0) {  // lands, often near an edge
+        Contact c{nextId++, uniform(0, kPad.width), uniform(0, kPad.height)};
+        if (next() % 2) c.x = next() % 2 ? uniform(0, 6) : kPad.width - uniform(0, 6);
+        contacts.push_back(c);
+      }
+      if (!contacts.empty() && next() % 25 == 0) contacts.erase(contacts.begin() + next() % contacts.size());
+      for (Contact& c : contacts) {
+        const double step = next() % 4 == 0 ? 0 : uniform(0, 3);
+        c.x = std::clamp(c.x + (next() % 3 == 0 ? uniform(-step, step) : 0), 0.0, kPad.width);
+        c.y = std::clamp(c.y + uniform(-step, step), 0.0, kPad.height);
+        if (next() % 60 == 0) c.palm = !c.palm;
+        if (next() % 80 == 0) c.sizeMm = uniform(5, 40);
+      }
+      const bool button = next() % 40 == 0;
+      const EngineResult r = engine.update(contacts, button, kPad, now);
+      for (const GestureEvent& e : r.events) {
+        switch (e.type) {
+          case GestureEvent::Type::Begin: paired &= !open; open = true; break;
+          case GestureEvent::Type::Move:
+            paired &= open;
+            finite &= std::isfinite(e.travelMm) && std::isfinite(e.speedMmS) && e.speedMmS >= 0;
+            break;
+          case GestureEvent::Type::End:
+          case GestureEvent::Type::Cancel: paired &= open; open = false; break;
+        }
+        ActionCommand c;
+        if (!actions.onEvent(e, s, kPad, c)) continue;
+        switch (c.kind) {
+          case ActionCommand::Kind::BeginLevel: levels &= !levelOpen; levelOpen = true; break;
+          case ActionCommand::Kind::Level: levels &= levelOpen && std::isfinite(c.change); break;
+          case ActionCommand::Kind::EndLevel:
+          case ActionCommand::Kind::CancelLevel: levels &= levelOpen; levelOpen = false; break;
+          case ActionCommand::Kind::Step: steps &= c.steps != 0; break;
+          case ActionCommand::Kind::Scroll: finite &= std::isfinite(c.change); break;
+          case ActionCommand::Kind::Finish: levels &= !levelOpen; break;
+        }
+      }
+      const auto state = engine.state();
+      held &= r.suppressPointer ==
+              (state == GestureEngine::State::Candidate || state == GestureEngine::State::Active);
+      if (contacts.empty()) idle &= state == GestureEngine::State::Idle && !open && !r.suppressPointer;
+    }
+  }
+  CHECK(paired);
+  CHECK(held);
+  CHECK(idle);
+  CHECK(finite);
+  CHECK(levels);
+  CHECK(steps);
+}
+
 void testGestureActionsContinuous() {
   Settings s = Settings::defaults();  // right edge: volume, 100% per full swipe
   GestureActions actions;
@@ -314,7 +493,44 @@ void testGestureActionsStepped() {
   CHECK(c.kind == ActionCommand::Kind::Step && c.steps == 2 && c.net == 2);  // 13 mm
   CHECK(actions.onEvent({GestureEvent::Type::Move, Edge::Top, -14}, s, kPad, c));
   CHECK(c.steps == -2 && c.net == 0);  // back to -1 mm: two steps back
-  CHECK(!actions.onEvent({GestureEvent::Type::End, Edge::Top, 0}, s, kPad, c));
+  CHECK(actions.onEvent({GestureEvent::Type::End, Edge::Top, 0}, s, kPad, c));
+  CHECK(c.kind == ActionCommand::Kind::Finish && !c.cancelled && c.action == Action::Seek);
+  CHECK(!actions.onEvent({GestureEvent::Type::Move, Edge::Top, 8}, s, kPad, c));  // over
+}
+
+void testGestureActionsScroll() {
+  Settings s = Settings::defaults();
+  s.edge(Edge::Right).action = Action::Scroll;
+  s.edge(Edge::Right).stepMm = 5;
+  GestureActions actions;
+  ActionCommand c;
+  CHECK(!actions.onEvent({GestureEvent::Type::Begin, Edge::Right, 0}, s, kPad, c));
+  CHECK(actions.onEvent({GestureEvent::Type::Move, Edge::Right, 7.5}, s, kPad, c));
+  CHECK(c.kind == ActionCommand::Kind::Scroll && std::fabs(c.change - 1.5) < 1e-9);
+  CHECK(actions.onEvent({GestureEvent::Type::Move, Edge::Right, -1}, s, kPad, c));
+  CHECK(std::fabs(c.change + 0.2) < 1e-9);  // each move on its own, fractions and all
+  CHECK(actions.onEvent({GestureEvent::Type::Cancel, Edge::Right, 0}, s, kPad, c));
+  CHECK(c.kind == ActionCommand::Kind::Finish && c.cancelled);
+}
+
+void testSpeedGain() {
+  CHECK(std::fabs(speedGain(120) - 1) < 1e-9);
+  CHECK(speedGain(20) < 0.5);
+  CHECK(speedGain(400) > 2);
+  CHECK(speedGain(0) > 0.3);       // never stops a slow slide altogether
+  CHECK(speedGain(1e6) <= 3.0);    // nor runs away on a glitch
+  for (double v = 0; v < 600; v += 10) CHECK(speedGain(v + 10) >= speedGain(v));
+
+  Settings s = Settings::defaults();
+  s.edge(Edge::Right).speedSensitive = true;
+  GestureActions slow, fast;
+  ActionCommand a, b;
+  slow.onEvent({GestureEvent::Type::Begin, Edge::Right, 0}, s, kPad, a);
+  fast.onEvent({GestureEvent::Type::Begin, Edge::Right, 0}, s, kPad, b);
+  slow.onEvent({GestureEvent::Type::Move, Edge::Right, 15, 30}, s, kPad, a);
+  fast.onEvent({GestureEvent::Type::Move, Edge::Right, 15, 300}, s, kPad, b);
+  CHECK(a.change > 0 && a.change < 0.2 * 0.6);  // 15 mm is 20% without the curve
+  CHECK(b.change > 0.2 * 1.8);
 }
 
 void testMtParser() {
@@ -443,6 +659,94 @@ void testSettingsParsingIsForgiving() {
   CHECK(s.edge(Edge::Right).action == Action::Volume);  // unknown action keeps the default
 }
 
+void testAppProfiles() {
+  Settings s = Settings::defaults();
+  AppProfile vlc;
+  vlc.exe = "vlc.exe";
+  vlc.name = "VLC media player";
+  vlc.edges = s.edges;
+  vlc.edge(Edge::Top) = {Action::Seek, 9, 100, 4, true, "", "", true};
+  vlc.edge(Edge::Bottom).action = Action::Scroll;
+  s.apps.push_back(vlc);
+  AppProfile chrome;
+  chrome.exe = "chrome.exe";
+  chrome.name = "Google Chrome";
+  chrome.edges = s.edges;
+  chrome.edge(Edge::Top) = {Action::Keys, 6, 100, 10, false, "Ctrl+Tab", "Ctrl+Shift+Tab"};
+  s.apps.push_back(chrome);
+
+  const Settings back = parseSettings(serializeSettings(s));
+  CHECK(back == s);
+  CHECK(back.apps.size() == 2 && back.apps[0].exe == "vlc.exe" && back.apps[1].exe == "chrome.exe");
+  CHECK(back.findApp("C:\\Program Files\\VideoLAN\\VLC\\VLC.EXE") == &back.apps[0]);
+  CHECK(back.findApp("notepad.exe") == nullptr);
+  CHECK(back.edgesFor("chrome.exe")[static_cast<int>(Edge::Top)].keyForward == "Ctrl+Tab");
+  CHECK(&back.edgesFor("explorer.exe") == &back.edges);
+
+  // Hand-written: a short section borrows the rest from the main edges,
+  // wherever they are in the file.
+  const Settings hand = parseSettings(
+      "[APP: Code.exe]\n"
+      "top.action = tabs\n"
+      "sideways.action = zoom\n"
+      "left.zone_mm = 12\n"
+      "[left]\n"
+      "action = volume\n"
+      "[app:]\n"
+      "name = nothing\n"
+      "[app: code.exe]\n"
+      "name = Visual Studio Code\n");
+  CHECK(hand.apps.size() == 1);
+  const AppProfile& code = hand.apps[0];
+  CHECK(code.exe == "code.exe" && code.name == "Visual Studio Code");
+  CHECK(code.edge(Edge::Top).action == Action::Tabs);
+  CHECK(code.edge(Edge::Left).action == Action::Volume);  // from [left], read later
+  CHECK(code.edge(Edge::Left).zoneMm == 12);
+  CHECK(code.edge(Edge::Right).action == Action::Volume);  // the default right edge
+  CHECK(exeKey("D:/Tools/My App.EXE") == "my app.exe");
+}
+
+void testNewActions() {
+  Action a = Action::None;
+  CHECK(parseAction("Scroll", a) && a == Action::Scroll);
+  CHECK(parseAction("desktops", a) && a == Action::Desktops);
+  CHECK(parseAction("apps", a) && a == Action::Apps);
+  CHECK(isSmooth(Action::Scroll) && !isStepped(Action::Scroll) && !isContinuous(Action::Scroll));
+  CHECK(isStepped(Action::Desktops) && isStepped(Action::Apps) && isStepped(Action::Keys));
+  CHECK(!isStepped(Action::None) && !isStepped(Action::Volume));
+  for (int i = 0; i < kActionCount; ++i) {
+    Action back = Action::None;
+    CHECK(parseAction(actionId(static_cast<Action>(i)), back) && back == static_cast<Action>(i));
+    CHECK(defaultStepMm(static_cast<Action>(i)) >= kMinStepMm);
+  }
+  Settings s = parseSettings("[right]\naction = apps\nspeed_sensitive = yes\n");
+  CHECK(s.edge(Edge::Right).action == Action::Apps && s.edge(Edge::Right).speedSensitive);
+}
+
+void testMtParserContactSize() {
+  using namespace evdev;
+  MtParser p;
+  p.configure({0, 1200, 12}, {0, 800, 12}, 2, 0, {0, 255, 0});  // size in X units
+  p.feed(kEvAbs, kAbsMtTrackingId, 1);
+  p.feed(kEvAbs, kAbsMtPositionX, 600);
+  p.feed(kEvAbs, kAbsMtPositionY, 400);
+  p.feed(kEvAbs, kAbsMtTouchMajor, 120);
+  CHECK(p.feed(kEvSyn, kSynReport, 0));
+  CHECK(std::fabs(p.contacts()[0].sizeMm - 10) < 1e-9);
+  p.feed(kEvAbs, kAbsMtTrackingId, -1);
+  p.feed(kEvSyn, kSynReport, 0);
+  p.feed(kEvAbs, kAbsMtTrackingId, 2);  // a new touch doesn't inherit the old size
+  CHECK(p.feed(kEvSyn, kSynReport, 0));
+  CHECK(p.contacts()[0].sizeMm == 0);
+
+  MtParser unknown;  // no resolution anywhere: sizes can't be trusted
+  unknown.configure({0, 1200, 0}, {0, 800, 0}, 2, 0, {0, 255, 0});
+  unknown.feed(kEvAbs, kAbsMtTrackingId, 1);
+  unknown.feed(kEvAbs, kAbsMtTouchMajor, 200);
+  unknown.feed(kEvSyn, kSynReport, 0);
+  CHECK(unknown.contacts()[0].sizeMm == 0);
+}
+
 void testPopupSettingsParsing() {
   Settings s = parseSettings(
       "[general]\n"
@@ -501,6 +805,20 @@ int main() {
       {"settings round trip", testSettingsRoundTrip},
       {"settings parsing is forgiving", testSettingsParsingIsForgiving},
       {"popup settings parsing", testPopupSettingsParsing},
+      {"gesture actions: scroll", testGestureActionsScroll},
+      {"speed gain", testSpeedGain},
+      {"jitter doesn't nudge the level", testJitterDoesntNudgeTheLevel},
+      {"speed is measured", testSpeedIsMeasured},
+      {"resting thumb doesn't block a swipe", testRestingThumbDoesntBlockASwipe},
+      {"fresh thumb still blocks", testFreshThumbStillBlocks},
+      {"woken resting touch doesn't swipe", testWokenRestingTouchDoesntSwipe},
+      {"big contact is a palm", testBigContactIsAPalm},
+      {"candidate started once", testCandidateStartedOnce},
+      {"set edges switches profile", testSetEdgesSwitchesProfile},
+      {"app profiles", testAppProfiles},
+      {"new actions", testNewActions},
+      {"multitouch parser: contact size", testMtParserContactSize},
+      {"random touches stay consistent", testRandomTouchesStayConsistent},
   };
   for (const auto& [name, fn] : tests) {
     int before = failures;

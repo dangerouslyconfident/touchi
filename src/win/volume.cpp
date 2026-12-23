@@ -27,12 +27,18 @@ bool VolumeControl::open(double& level, bool& muted) {
     endpoint_ = nullptr;
     return false;
   }
-  float scalar = 0;
-  BOOL mute = FALSE;
-  if (FAILED(endpoint_->GetMasterVolumeLevelScalar(&scalar))) {
+  if (!read(level, muted)) {
     close();
     return false;
   }
+  return true;
+}
+
+bool VolumeControl::read(double& level, bool& muted) {
+  if (!endpoint_) return false;
+  float scalar = 0;
+  BOOL mute = FALSE;
+  if (FAILED(endpoint_->GetMasterVolumeLevelScalar(&scalar))) return false;
   endpoint_->GetMute(&mute);
   level = scalar;
   muted = mute != FALSE;

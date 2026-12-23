@@ -26,12 +26,14 @@ struct PadInfo {
   std::wstring name;
   PadSize size{105, 70};
   bool sizeMeasured = false;  // reported by the device rather than estimated
+  bool reportsSize = false;   // says how big each contact is, which helps spot palms
 };
 
 // What the touchpad is doing right now, for the settings window's live view.
 struct LiveFrame {
   PadSize size;
   std::vector<Contact> contacts;
+  std::vector<bool> resting;  // per contact: parked on the pad, not counted as a finger
   bool candidate = false;  // a finger is on an edge, not yet decided
   bool active = false;     // an edge gesture is running
   Edge edge = Edge::Left;

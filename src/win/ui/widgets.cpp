@@ -174,8 +174,11 @@ bool NavItem::onKey(UINT vk) {
 // ------------------------------------------------------------------ Button
 
 float Button::preferredWidth(Canvas& c) const {
-  float w = c.measure(text, textStyle(14)).width + 32;
+  float textWidth = c.measure(text, textStyle(14)).width;
+  if (maxTextWidth > 0) textWidth = std::min(textWidth, maxTextWidth);
+  float w = textWidth + 32;
   if (glyph) w += 24;
+  if (dropdown) w += 24;
   return std::ceil(w);
 }
 
@@ -201,7 +204,16 @@ void Button::paint(Canvas& c, const PaintState& s) {
     }
   }
   const TextStyle style = textStyle(14, DWRITE_FONT_WEIGHT_REGULAR, Align::Center);
-  if (glyph) {
+  if (dropdown) {
+    float x = rect.x + 12;
+    if (glyph) {
+      c.glyph(glyph, {x, rect.y, 16, rect.h}, 14, textColor);
+      x += 24;
+    }
+    const TextStyle left = textStyle(14);
+    c.text(text, {x, rect.y, rect.right() - 32 - x, rect.h}, left, textColor);
+    c.glyph(0xE70D, {rect.right() - 28, rect.y, 16, rect.h}, 10, s.p.text2);
+  } else if (glyph) {
     const float textWidth = c.measure(text, style).width;
     const float total = 16 + 8 + textWidth;
     const float x = rect.cx() - total / 2;

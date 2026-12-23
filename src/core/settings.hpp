@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace touchi {
 
@@ -16,12 +17,24 @@ inline constexpr std::array<Edge, kEdgeCount> kAllEdges{Edge::Left, Edge::Right,
 // Left and right edges run vertically: their gestures slide up and down.
 constexpr bool runsVertically(Edge e) { return e == Edge::Left || e == Edge::Right; }
 
-enum class Action : int { None, Volume, Brightness, Seek, Tracks, Zoom, Tabs, Keys };
-inline constexpr int kActionCount = 8;
+// New actions go at the end: the file names actions by id, but code indexes
+// tables by these values.
+enum class Action : int {
+  None, Volume, Brightness, Seek, Tracks, Zoom, Tabs, Keys,
+  Scroll,    // scrolls the window under the pointer, following the finger
+  Desktops,  // next / previous virtual desktop
+  Apps,      // the app switcher (Alt+Tab), held open while the finger is down
+};
+inline constexpr int kActionCount = 11;
 
-// Continuous actions turn finger travel into a 0-100% level. The others fire
-// one step (a key press, a scroll notch) per EdgeSettings::stepMm of travel.
+// Continuous actions turn finger travel into a 0-100% level. Scroll follows
+// the finger smoothly. The rest fire one step (a key press, a scroll notch)
+// per EdgeSettings::stepMm of travel.
 constexpr bool isContinuous(Action a) { return a == Action::Volume || a == Action::Brightness; }
+constexpr bool isSmooth(Action a) { return a == Action::Scroll; }
+constexpr bool isStepped(Action a) {
+  return a != Action::None && !isContinuous(a) && !isSmooth(a);
+}
 
 const char* edgeId(Edge e);       // "left", as written in the settings file
 const char* edgeName(Edge e);     // "Left edge"
@@ -65,15 +78,34 @@ inline constexpr double kMinPopupSize = 60, kMaxPopupSize = 160;
 inline constexpr double kMinPopupOpacity = 30, kMaxPopupOpacity = 100;
 inline constexpr double kMinPopupSeconds = 0.5, kMaxPopupSeconds = 5;
 inline constexpr double kMinTypingGuard = 0, kMaxTypingGuard = 2;
+inline constexpr size_t kMaxAppProfiles = 64;
 
 struct EdgeSettings {
   Action action = Action::None;
   double zoneMm = 8;              // how far in from the edge a gesture may start
   double fullSwipePercent = 100;  // continuous: level change for a swipe along the whole edge
-  double stepMm = 6;              // stepped: finger travel per step
+  double stepMm = 6;              // stepped: finger travel per step; scroll: per wheel notch
   bool invert = false;            // swap the increase / decrease directions
   std::string keyForward;         // Keys action: sent when sliding up or right, e.g. "Ctrl+Tab"
   std::string keyBackward;        // Keys action: sent when sliding down or left
+  // Slow swipes make fine changes and fast ones big changes, like pointer acceleration.
+  bool speedSensitive = false;
+
+  bool operator==(const EdgeSettings&) const = default;
+};
+using EdgeSet = std::array<EdgeSettings, kEdgeCount>;
+
+// Different edge actions while a particular app is in front. Windows only:
+// Linux has no general way to tell which app that is. A profile sets every
+// edge, starting from a copy of the main ones.
+struct AppProfile {
+  std::string exe;   // program file name, lower case, e.g. "chrome.exe"
+  std::string name;  // shown in the settings window, e.g. "Google Chrome"
+  EdgeSet edges{};
+
+  EdgeSettings& edge(Edge e) { return edges[static_cast<int>(e)]; }
+  const EdgeSettings& edge(Edge e) const { return edges[static_cast<int>(e)]; }
+  bool operator==(const AppProfile&) const = default;
 };
 
 struct PopupSettings {
@@ -88,6 +120,8 @@ struct PopupSettings {
   bool systemAccent = true;      // use the Windows accent colour...
   uint32_t accent = 0x0078D4;    // ...or this one, 0xRRGGBB
   bool showValue = true;         // the number next to the bar
+
+  bool operator==(const PopupSettings&) const = default;
 };
 
 struct Settings {
@@ -97,13 +131,24 @@ struct Settings {
   // Palm rejection: swipes that start this soon after a key press are ignored. 0 = off.
   double typingGuardSeconds = 0.5;
   PopupSettings popup;
-  std::array<EdgeSettings, kEdgeCount> edges{};
+  EdgeSet edges{};
+  std::vector<AppProfile> apps;  // per-app edge actions, see AppProfile
 
   EdgeSettings& edge(Edge e) { return edges[static_cast<int>(e)]; }
   const EdgeSettings& edge(Edge e) const { return edges[static_cast<int>(e)]; }
 
+  // The profile for a program, by file name or full path, ignoring case; or nullptr.
+  const AppProfile* findApp(std::string_view exe) const;
+  AppProfile* findApp(std::string_view exe);
+  // The edges `exe` uses: its profile's, or the main ones.
+  const EdgeSet& edgesFor(std::string_view exe) const;
+
+  bool operator==(const Settings&) const = default;
   static Settings defaults();
 };
+
+// "C:\Program Files\App\App.EXE" -> "app.exe"
+std::string exeKey(std::string_view pathOrName);
 
 std::string serializeSettings(const Settings& s);
 // Starts from the defaults and applies whatever the text sets; bad lines are skipped.

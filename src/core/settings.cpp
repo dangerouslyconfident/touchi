@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <map>
 #include <sstream>
 #include <system_error>
 
@@ -28,7 +29,15 @@ constexpr ActionInfo kActions[kActionCount] = {
     {Action::Zoom, "zoom", "Zoom in / out", 8},
     {Action::Tabs, "tabs", "Switch tabs", 15},
     {Action::Keys, "keys", "Custom keys", 10},
+    {Action::Scroll, "scroll", "Scroll", 5},
+    {Action::Desktops, "desktops", "Switch desktops", 25},
+    {Action::Apps, "apps", "Switch apps", 12},
 };
+static_assert([] {
+  for (int i = 0; i < kActionCount; ++i)
+    if (static_cast<int>(kActions[i].action) != i) return false;
+  return true;
+}(), "kActions must follow the order of Action");
 
 constexpr const char* kEdgeIds[kEdgeCount] = {"left", "right", "top", "bottom"};
 constexpr const char* kAppearanceIds[3] = {"auto", "light", "dark"};
@@ -38,6 +47,7 @@ constexpr const char* kPopupPositionIds[kPopupPositionCount] = {
     "top_left", "top", "top_right", "left", "center", "right", "bottom_left", "bottom", "bottom_right"};
 constexpr const char* kEdgeNames[kEdgeCount] = {"Left edge", "Right edge", "Top edge",
                                                 "Bottom edge"};
+constexpr std::string_view kAppPrefix = "app:";
 
 std::string_view trim(std::string_view s) {
   while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.remove_prefix(1);
@@ -112,6 +122,13 @@ std::string formatNumber(double v) {
   return buf;
 }
 
+// Names can't hold line breaks: the file is one setting per line.
+std::string oneLine(std::string_view s) {
+  std::string out(s);
+  std::replace_if(out.begin(), out.end(), [](char c) { return c == '\r' || c == '\n'; }, ' ');
+  return std::string(trim(out));
+}
+
 void applyEdgeKey(EdgeSettings& e, std::string_view key, std::string_view value) {
   if (key == "action") {
     parseAction(value, e.action);
@@ -123,11 +140,24 @@ void applyEdgeKey(EdgeSettings& e, std::string_view key, std::string_view value)
     parseNumber(value, kMinStepMm, kMaxStepMm, e.stepMm);
   } else if (key == "invert") {
     parseBool(value, e.invert);
+  } else if (key == "speed_sensitive") {
+    parseBool(value, e.speedSensitive);
   } else if (key == "key_forward") {
     e.keyForward = std::string(value);
   } else if (key == "key_backward") {
     e.keyBackward = std::string(value);
   }
+}
+
+void writeEdgeKeys(std::ostringstream& out, const EdgeSettings& e, const std::string& prefix) {
+  out << prefix << "action = " << actionId(e.action) << "\n";
+  out << prefix << "zone_mm = " << formatNumber(e.zoneMm) << "\n";
+  out << prefix << "full_swipe_percent = " << formatNumber(e.fullSwipePercent) << "\n";
+  out << prefix << "step_mm = " << formatNumber(e.stepMm) << "\n";
+  out << prefix << "invert = " << boolText(e.invert) << "\n";
+  out << prefix << "speed_sensitive = " << boolText(e.speedSensitive) << "\n";
+  out << prefix << "key_forward = " << e.keyForward << "\n";
+  out << prefix << "key_backward = " << e.keyBackward << "\n";
 }
 
 void applyGeneralKey(Settings& s, std::string_view key, std::string_view value) {
@@ -164,6 +194,25 @@ void applyPopupKey(PopupSettings& p, std::string_view key, std::string_view valu
   }
 }
 
+// An app section's lines, kept until the whole file is read: a profile starts
+// from the main edges, which may come later in a hand-edited file.
+struct PendingApp {
+  std::string exe;
+  std::vector<std::pair<std::string, std::string>> lines;
+};
+
+void applyAppKey(AppProfile& app, std::string_view key, std::string_view value) {
+  if (key == "name") {
+    app.name = oneLine(value);
+    return;
+  }
+  const size_t dot = key.find('.');
+  if (dot == std::string_view::npos) return;
+  const std::string_view edgeName = key.substr(0, dot);
+  for (Edge e : kAllEdges)
+    if (iequals(edgeName, edgeId(e))) applyEdgeKey(app.edge(e), key.substr(dot + 1), value);
+}
+
 }  // namespace
 
 const char* appearanceId(Appearance a) { return kAppearanceIds[static_cast<int>(a)]; }
@@ -197,6 +246,31 @@ bool parseAction(std::string_view id, Action& out) {
   return false;
 }
 
+std::string exeKey(std::string_view pathOrName) {
+  const size_t slash = pathOrName.find_last_of("\\/");
+  if (slash != std::string_view::npos) pathOrName.remove_prefix(slash + 1);
+  std::string key(trim(pathOrName));
+  for (char& c : key) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  return key;
+}
+
+const AppProfile* Settings::findApp(std::string_view exe) const {
+  if (apps.empty() || exe.empty()) return nullptr;
+  const std::string key = exeKey(exe);
+  for (const AppProfile& app : apps)
+    if (app.exe == key) return &app;
+  return nullptr;
+}
+
+AppProfile* Settings::findApp(std::string_view exe) {
+  return const_cast<AppProfile*>(static_cast<const Settings*>(this)->findApp(exe));
+}
+
+const EdgeSet& Settings::edgesFor(std::string_view exe) const {
+  const AppProfile* app = findApp(exe);
+  return app ? app->edges : edges;
+}
+
 Settings Settings::defaults() {
   Settings s;
   s.edge(Edge::Left) = {Action::Brightness, 8, 100, 6, false, "", ""};
@@ -208,21 +282,25 @@ Settings Settings::defaults() {
 
 std::string serializeSettings(const Settings& s) {
   std::ostringstream out;
-  out << "# touchi settings. The settings window rewrites this file;\n"
-         "# hand edits are fine while the app is closed.\n"
+  out << "# touchi settings. touchi notices when this file changes and applies it,\n"
+         "# so hand edits work while it runs.\n"
          "#\n"
          "# theme: auto (follow Windows), light, dark\n"
          "# ignore_after_typing_seconds: swipes starting this soon after typing are\n"
          "#   ignored, so a palm resting on the touchpad doesn't trigger them (0 = off)\n"
-         "# action: none, volume, brightness, seek, tracks, zoom, tabs, keys\n"
+         "# action: none, volume, brightness, seek, tracks, zoom, tabs, keys, scroll,\n"
+         "#   desktops, apps\n"
          "# zone_mm: how far in from the edge a swipe may start\n"
          "# full_swipe_percent: volume/brightness change for a swipe along the whole edge\n"
-         "# step_mm: finger travel per step for the other actions\n"
+         "# step_mm: finger travel per step for the other actions (scroll: per wheel notch)\n"
+         "# speed_sensitive: slow swipes make small changes, fast swipes big ones\n"
          "# key_forward / key_backward: keys for action = keys, e.g. Ctrl+Shift+Tab\n"
          "# popup style: bar, vertical, tile, minimal\n"
          "# popup position: top_left, top, top_right, left, center, right,\n"
          "#                 bottom_left, bottom, bottom_right\n"
-         "# popup accent: system or a colour like #3A7BD5\n\n";
+         "# popup accent: system or a colour like #3A7BD5\n"
+         "# [app: name.exe] sections (Windows): the edges to use while that program is in\n"
+         "#   front, written as <edge>.<setting>, e.g. top.action = tabs\n\n";
   out << "[general]\n";
   out << "enabled = " << boolText(s.enabled) << "\n";
   out << "theme = " << appearanceId(s.theme) << "\n";
@@ -243,23 +321,24 @@ std::string serializeSettings(const Settings& s) {
   out << "show_value = " << boolText(p.showValue) << "\n";
 
   for (Edge edge : kAllEdges) {
-    const EdgeSettings& e = s.edge(edge);
     out << "\n[" << edgeId(edge) << "]\n";
-    out << "action = " << actionId(e.action) << "\n";
-    out << "zone_mm = " << formatNumber(e.zoneMm) << "\n";
-    out << "full_swipe_percent = " << formatNumber(e.fullSwipePercent) << "\n";
-    out << "step_mm = " << formatNumber(e.stepMm) << "\n";
-    out << "invert = " << boolText(e.invert) << "\n";
-    out << "key_forward = " << e.keyForward << "\n";
-    out << "key_backward = " << e.keyBackward << "\n";
+    writeEdgeKeys(out, s.edge(edge), "");
+  }
+  for (const AppProfile& app : s.apps) {
+    if (app.exe.empty()) continue;
+    out << "\n[app: " << oneLine(app.exe) << "]\n";
+    out << "name = " << oneLine(app.name) << "\n";
+    for (Edge edge : kAllEdges) writeEdgeKeys(out, app.edge(edge), std::string(edgeId(edge)) + ".");
   }
   return out.str();
 }
 
 Settings parseSettings(std::string_view text) {
   Settings s = Settings::defaults();
-  enum class Section { Unknown, General, Popup, Edge } section = Section::Unknown;
+  enum class Section { Unknown, General, Popup, Edge, App } section = Section::Unknown;
   Edge edge = Edge::Left;
+  std::vector<PendingApp> apps;
+  size_t currentApp = 0;
 
   while (!text.empty()) {
     size_t eol = text.find('\n');
@@ -278,6 +357,21 @@ Settings parseSettings(std::string_view text) {
           edge = e;
         }
       }
+      if (name.size() > kAppPrefix.size() && iequals(name.substr(0, kAppPrefix.size()), kAppPrefix)) {
+        const std::string exe = exeKey(name.substr(kAppPrefix.size()));
+        if (!exe.empty()) {
+          auto it = std::find_if(apps.begin(), apps.end(),
+                                 [&](const PendingApp& a) { return a.exe == exe; });
+          if (it == apps.end() && apps.size() < kMaxAppProfiles) {
+            apps.push_back({exe, {}});
+            it = apps.end() - 1;
+          }
+          if (it != apps.end()) {
+            currentApp = static_cast<size_t>(it - apps.begin());
+            section = Section::App;
+          }
+        }
+      }
       continue;
     }
     size_t eq = line.find('=');
@@ -285,13 +379,22 @@ Settings parseSettings(std::string_view text) {
     std::string_view key = trim(line.substr(0, eq));
     std::string_view value = trim(line.substr(eq + 1));
 
-    if (section == Section::General) {
-      applyGeneralKey(s, key, value);
-    } else if (section == Section::Popup) {
-      applyPopupKey(s.popup, key, value);
-    } else if (section == Section::Edge) {
-      applyEdgeKey(s.edge(edge), key, value);
+    switch (section) {
+      case Section::General: applyGeneralKey(s, key, value); break;
+      case Section::Popup: applyPopupKey(s.popup, key, value); break;
+      case Section::Edge: applyEdgeKey(s.edge(edge), key, value); break;
+      case Section::App: apps[currentApp].lines.emplace_back(key, value); break;
+      case Section::Unknown: break;
     }
+  }
+
+  for (const PendingApp& pending : apps) {
+    AppProfile app;
+    app.exe = pending.exe;
+    app.edges = s.edges;  // whatever the section leaves out is as on the main edges
+    for (const auto& [key, value] : pending.lines) applyAppKey(app, key, value);
+    if (app.name.empty()) app.name = app.exe;
+    s.apps.push_back(std::move(app));
   }
   return s;
 }

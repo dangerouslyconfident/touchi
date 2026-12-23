@@ -6,11 +6,13 @@
 #include <algorithm>
 #include <cmath>
 #include <cwchar>
+#include <cwctype>
 #include <string>
 #include <tuple>
 #include <utility>
 
 #include "win/autostart.hpp"
+#include "win/foreground.hpp"
 #include "win/popup_render.hpp"
 #include "win/theme.hpp"
 #include "win/tray.hpp"
@@ -26,7 +28,7 @@ using ui::textStyle;
 
 constexpr wchar_t kWindowClass[] = L"TouchiSettings";
 constexpr DWORD kWindowStyle = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-constexpr float kClientW = 1000, kClientH = 648;  // DIPs
+constexpr float kClientW = 1080, kClientH = 648;  // DIPs
 constexpr float kSidebar = 236;
 constexpr float kContentTop = 108;
 constexpr UINT_PTR kAnimTimer = 1;
@@ -48,6 +50,19 @@ constexpr wchar_t kGlyphUndo = 0xE777;
 constexpr wchar_t kGlyphPlay = 0xE768;
 constexpr wchar_t kGlyphLightbulb = 0xE82F;
 constexpr wchar_t kGlyphKeyboard = 0xE765;
+constexpr wchar_t kGlyphApps = 0xE74C;
+
+// The action tiles, in reading order: levels, media, moving around, then custom keys.
+constexpr Action kTileOrder[kActionCount] = {
+    Action::None,  Action::Volume, Action::Brightness, Action::Seek,     Action::Tracks, Action::Zoom,
+    Action::Scroll, Action::Tabs,  Action::Apps,       Action::Desktops, Action::Keys,
+};
+
+int tileFor(Action a) {
+  for (int i = 0; i < kActionCount; ++i)
+    if (kTileOrder[i] == a) return i;
+  return 0;
+}
 
 // Choices for ignoring swipes after typing, in seconds.
 constexpr double kTypingGuardChoices[] = {0, 0.25, 0.5, 1};
@@ -77,6 +92,9 @@ const wchar_t* shortLabel(Action a) {
     case Action::Zoom: return L"Zoom";
     case Action::Tabs: return L"Tabs";
     case Action::Keys: return L"Keys";
+    case Action::Scroll: return L"Scroll";
+    case Action::Desktops: return L"Desktops";
+    case Action::Apps: return L"Apps";
   }
   return L"";
 }
@@ -91,6 +109,9 @@ const wchar_t* tileLabel(Action a) {
     case Action::Zoom: return L"Zoom";
     case Action::Tabs: return L"Switch tabs";
     case Action::Keys: return L"Custom keys";
+    case Action::Scroll: return L"Scroll";
+    case Action::Desktops: return L"Desktops";
+    case Action::Apps: return L"Switch apps";
   }
   return L"";
 }
@@ -143,6 +164,23 @@ std::wstring hintFor(Edge edge, const EdgeSettings& s) {
       break;
     case Action::Tabs:
       std::swprintf(buf, 320, L"Slide %ls for the next tab, %ls for the previous one.", fwd, back);
+      break;
+    case Action::Scroll:
+      std::swprintf(buf, 320,
+                    L"Slide along the edge to scroll the window under the pointer, smoothly. The "
+                    L"page moves %ls, like %ls.",
+                    s.invert ? L"against your finger" : L"with your finger",
+                    s.invert ? L"a mouse wheel" : L"two-finger scrolling");
+      break;
+    case Action::Desktops:
+      std::swprintf(buf, 320, L"Slide %ls for the next virtual desktop, %ls for the previous one.",
+                    fwd, back);
+      break;
+    case Action::Apps:
+      std::swprintf(buf, 320,
+                    L"Like Alt+Tab: keep your finger down and slide %ls or %ls to move through "
+                    L"your open apps, then lift it to switch.",
+                    fwd, back);
       break;
     case Action::Keys:
       return L"";
@@ -229,18 +267,21 @@ class PadView : public ui::Widget {
 
     // Header: what this is, and whether fingers are being seen right now.
     c.text(L"Your touchpad", {rect.x + 16, rect.y + 10, 200, 20}, textStyle(12), p.text2);
-    size_t fingers = 0, palms = 0;
+    size_t fingers = 0, palms = 0, resting = 0;
     if (st_->hasLive)
-      for (const Contact& f : st_->live.contacts) ++(f.palm ? palms : fingers);
+      for (size_t i = 0; i < st_->live.contacts.size(); ++i)
+        ++(st_->live.contacts[i].palm ? palms : isResting(i) ? resting : fingers);
     std::wstring status = L"Touch it to try";
     Color statusColor = p.text3;
-    if (palms > 0 && fingers == 0) {
-      status = L"Palm ignored";
+    const wchar_t* ignored = palms > 0 ? L"palm ignored" : resting > 0 ? L"resting finger ignored" : nullptr;
+    if (ignored && fingers == 0) {
+      status = ignored;
+      status[0] = static_cast<wchar_t>(std::towupper(status[0]));
       statusColor = p.text2;
     }
     if (fingers > 0) {
       status = fingers == 1 ? L"1 finger" : std::to_wstring(fingers) + L" fingers";
-      if (palms > 0) status += L", palm ignored";
+      if (ignored) status += std::wstring(L", ") + ignored;
       statusColor = p.text2;
       const float w = c.measure(status, textStyle(12)).width;
       c.fillCircle(rect.right() - 16 - w - 10, rect.y + 20, 4, p.accent);
@@ -253,7 +294,7 @@ class PadView : public ui::Widget {
     c.fillRound(g.pad, radius, p.dark ? white(0.045f) : black(0.03f));
     c.pushRoundClip(g.pad, radius);
     for (Edge e : kAllEdges) {
-      const bool assigned = st_->settings.edge(e).action != Action::None;
+      const bool assigned = st_->editEdge(e).action != Action::None;
       const bool active = st_->hasLive && st_->live.active && st_->live.edge == e;
       float a = assigned ? (p.dark ? 0.26f : 0.2f) : 0.05f;
       if (hover_ == static_cast<int>(e)) a += 0.1f;
@@ -268,7 +309,7 @@ class PadView : public ui::Widget {
 
     // Labels: inside the zone when it's wide enough, just inside the pad otherwise.
     for (Edge e : kAllEdges) {
-      const bool assigned = st_->settings.edge(e).action != Action::None;
+      const bool assigned = st_->editEdge(e).action != Action::None;
       const bool active = st_->hasLive && st_->live.active && st_->live.edge == e;
       const Rect r = band(g, e);
       const float thickness = runsVertically(e) ? r.w : r.h;
@@ -286,7 +327,7 @@ class PadView : public ui::Widget {
         c.setTransform(D2D1::Matrix3x2F::Rotation(e == Edge::Left ? -90.0f : 90.0f,
                                                   D2D1::Point2F(cx, cy)) *
                        saved);
-      c.text(shortLabel(st_->settings.edge(e).action), {cx - 100, cy - 10, 200, 20},
+      c.text(shortLabel(st_->editEdge(e).action), {cx - 100, cy - 10, 200, 20},
              textStyle(12, st_->selected == e ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_REGULAR,
                        Align::Center),
              ink);
@@ -296,12 +337,14 @@ class PadView : public ui::Widget {
     // Fingers, from the live touchpad feed.
     if (st_->hasLive && st_->live.size.width > 0 && st_->live.size.height > 0) {
       const float r = std::clamp(4.5f * g.scale, 7.0f, 15.0f);
-      for (const Contact& f : st_->live.contacts) {
+      for (size_t i = 0; i < st_->live.contacts.size(); ++i) {
+        const Contact& f = st_->live.contacts[i];
         const float x = g.pad.x + static_cast<float>(f.x / st_->live.size.width) * g.pad.w;
         const float y = g.pad.y + static_cast<float>(f.y / st_->live.size.height) * g.pad.h;
-        if (f.palm) {  // a hollow ring: seen, and ignored
-          c.fillCircle(x, y, r * 1.7f, p.text.alpha(0.06f));
-          c.strokeCircle(x, y, r * 1.7f, p.text3, 1.5f);
+        if (f.palm || isResting(i)) {  // a hollow ring: seen, and ignored
+          const float ring = f.palm ? r * 1.7f : r;
+          c.fillCircle(x, y, ring, p.text.alpha(0.06f));
+          c.strokeCircle(x, y, ring, p.text3, 1.5f);
           continue;
         }
         const Color fill = st_->live.active      ? p.accent
@@ -369,7 +412,7 @@ class PadView : public ui::Widget {
   }
 
   Rect band(const Geometry& g, Edge e) const {
-    const float z = static_cast<float>(st_->settings.edge(e).zoneMm) * g.scale;
+    const float z = static_cast<float>(st_->editEdge(e).zoneMm) * g.scale;
     switch (e) {
       case Edge::Left: return {g.pad.x, g.pad.y, z, g.pad.h};
       case Edge::Right: return {g.pad.right() - z, g.pad.y, z, g.pad.h};
@@ -377,6 +420,10 @@ class PadView : public ui::Widget {
       case Edge::Bottom: return {g.pad.x, g.pad.bottom() - z, g.pad.w, z};
     }
     return {};
+  }
+
+  bool isResting(size_t i) const {
+    return i < st_->live.resting.size() && st_->live.resting[i];
   }
 
   int edgeAt(float x, float y) const {
@@ -813,10 +860,11 @@ void SettingsWindow::build() {
                              [this](int i) { select(static_cast<Edge>(i)); });
   actionCaption_ = add<Label>(kEdges, L"", textStyle(14, DWRITE_FONT_WEIGHT_SEMI_BOLD));
   std::vector<TileGrid::Item> items;
-  for (int a = 0; a < kActionCount; ++a)
-    items.push_back({actionGlyph(static_cast<Action>(a)), tileLabel(static_cast<Action>(a))});
-  actions_ = add<TileGrid>(kEdges, std::move(items), 2,
-                           [this](int i) { setAction(static_cast<Action>(i)); });
+  for (Action a : kTileOrder) items.push_back({actionGlyph(a), tileLabel(a)});
+  actions_ = add<TileGrid>(kEdges, std::move(items), 3, [this](int i) { setAction(kTileOrder[i]); });
+  profileButton_ = add<Button>(kEdges, L"All apps", [this] { showProfileMenu(); }, false, kGlyphApps);
+  profileButton_->dropdown = true;
+  profileButton_->maxTextWidth = 200;
   hint_ = add<Label>(kEdges, L"", wrapped(12), secondary);
   edgeCard_ = add<Card>(kEdges);
   zone_ = add<Slider>(
@@ -834,6 +882,13 @@ void SettingsWindow::build() {
   invert_ = add<Toggle>(kEdges, [this](bool on) {
     edge().invert = on;
     refresh();
+    commit();
+  });
+  speedLabel_ = add<Label>(kEdges, L"Speed-sensitive", textStyle(14));
+  speedDescription_ = add<Label>(kEdges, L"Slow slides make fine changes, quick ones big changes.",
+                                 wrapped(12), secondary);
+  speed_ = add<Toggle>(kEdges, [this](bool on) {
+    edge().speedSensitive = on;
     commit();
   });
   keyForwardLabel_ = add<Label>(kEdges, L"", textStyle(12), secondary);
@@ -1037,6 +1092,11 @@ void SettingsWindow::layout() {
 void SettingsWindow::layoutEdges(float x0, float cw) {
   const float left = 336, gap = 26;
   const float rx = x0 + left + gap, rw = cw - left - gap;
+  // Which app's edges these are, at the right of the page title.
+  const float profileTextW = std::min(
+      profileButton_->maxTextWidth, ui::measureText(profileButton_->text, textStyle(14), 1000).width);
+  const float profileW = std::ceil(profileTextW) + 12 + 24 + 36;
+  profileButton_->rect = {x0 + cw - profileW, 30, profileW, 34};
   padView_->rect = {x0, kContentTop, left, 284};
   const float tipsTop = padView_->rect.bottom() + 12;
   const float tipsW = left - 58 - 18;  // lined up with the card's title, after its icon
@@ -1065,7 +1125,8 @@ void SettingsWindow::layoutEdges(float x0, float cw) {
   }
   for (ui::Widget* w : {static_cast<ui::Widget*>(edgeCard_), static_cast<ui::Widget*>(zone_),
                         static_cast<ui::Widget*>(sensitivity_), static_cast<ui::Widget*>(invertLabel_),
-                        static_cast<ui::Widget*>(invert_)})
+                        static_cast<ui::Widget*>(invert_), static_cast<ui::Widget*>(speedLabel_),
+                        static_cast<ui::Widget*>(speedDescription_), static_cast<ui::Widget*>(speed_)})
     w->visible = !none;
   for (ui::Widget* w : {static_cast<ui::Widget*>(keyForwardLabel_),
                         static_cast<ui::Widget*>(keyForward_),
@@ -1084,6 +1145,11 @@ void SettingsWindow::layoutEdges(float x0, float cw) {
   invertLabel_->rect = {ix, y, iw - 120, 32};
   invert_->rect = {ix + iw - 110, y, 110, 32};
   y += 40;
+  speedLabel_->rect = {ix, y, iw - 120, 22};
+  speed_->rect = {ix + iw - 110, y + 4, 110, 32};
+  const float speedTextH = ui::measureText(speedDescription_->text, speedDescription_->style, iw - 120).height;
+  speedDescription_->rect = {ix, y + 22, iw - 120, speedTextH + 2};
+  y += std::max(40.0f, 26 + speedTextH) + 6;
   if (keys) {
     const float half = (iw - 12) / 2;
     keyForwardLabel_->rect = {ix, y, half, 18};
@@ -1221,7 +1287,15 @@ void SettingsWindow::refresh() {
   // Edges
   const EdgeSettings& e = edge();
   edgeTabs_->selected = static_cast<int>(state_.selected);
-  actions_->selected = static_cast<int>(e.action);
+  actions_->selected = tileFor(e.action);
+  if (state_.profile >= static_cast<int>(s.apps.size())) state_.profile = -1;
+  const AppProfile* app = state_.profile >= 0 ? &s.apps[state_.profile] : nullptr;
+  const std::wstring appName = app ? widen(app->name) : L"";
+  profileButton_->text = app ? appName : L"All apps";
+  subtitles_[static_cast<int>(SettingsPage::Edges)]->text =
+      app ? L"What sliding along each edge does while " + appName + L" is in front."
+          : L"Choose what sliding along each edge of the touchpad does.";
+  speed_->set(e.speedSensitive);
   actionCaption_->text = std::wstring(L"Sliding along the ") + edgeWord(state_.selected) + L" edge";
   hint_->text = hintFor(state_.selected, e);
   zone_->set(e.zoneMm);
@@ -1233,7 +1307,8 @@ void SettingsWindow::refresh() {
     sensitivity_->format = [](double v) { return format(L"%.0f%%", v); };
     sensitivity_->set(e.fullSwipePercent);
   } else {
-    sensitivity_->title = L"Slide distance per step";
+    sensitivity_->title =
+        isSmooth(e.action) ? L"Slide distance per scroll notch" : L"Slide distance per step";
     sensitivity_->min = kMinStepMm;
     sensitivity_->max = kMaxStepMm;
     sensitivity_->step = 1;
@@ -1356,6 +1431,96 @@ void SettingsWindow::tryTick() {
   if (++tryStep_ > kTrySteps) {
     tryStep_ = -1;
     KillTimer(hwnd_, kTryTimer);
+  }
+}
+
+void SettingsWindow::setProfile(int index) {
+  state_.profile = index;
+  refresh();
+  layout();
+}
+
+void SettingsWindow::addProfile(const std::wstring& exePath) {
+  std::vector<AppProfile>& apps = state_.settings.apps;
+  const std::string exe = exeKey(narrow(exePath));
+  if (exe.empty()) return;
+  for (size_t i = 0; i < apps.size(); ++i) {
+    if (apps[i].exe == exe) {  // already there: just show it
+      setProfile(static_cast<int>(i));
+      return;
+    }
+  }
+  if (apps.size() >= kMaxAppProfiles) return;
+  AppProfile app;
+  app.exe = exe;
+  app.name = narrow(programName(exePath));
+  app.edges = state_.settings.edges;  // starts out like every other app
+  apps.push_back(std::move(app));
+  setProfile(static_cast<int>(apps.size()) - 1);
+  commit();
+}
+
+// Lists the app profiles, offers the apps that are open to add one, and
+// removes the one shown.
+void SettingsWindow::showProfileMenu() {
+  enum : UINT { kAll = 1, kBrowse, kRemove, kFirstProfile = 100, kFirstRunning = 1000 };
+  constexpr size_t kMostRunning = 40;
+  const Settings& s = state_.settings;
+  HMENU menu = CreatePopupMenu();
+  AppendMenuW(menu, MF_STRING | (state_.profile < 0 ? MF_CHECKED : 0), kAll, L"All apps");
+  for (size_t i = 0; i < s.apps.size(); ++i)
+    AppendMenuW(menu, MF_STRING | (state_.profile == static_cast<int>(i) ? MF_CHECKED : 0),
+                kFirstProfile + i, widen(s.apps[i].name).c_str());
+  AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+
+  HMENU add = CreatePopupMenu();
+  const std::vector<RunningApp> running = runningApps();
+  bool listed = false;
+  for (size_t i = 0; i < running.size() && i < kMostRunning; ++i) {
+    if (s.findApp(narrow(running[i].path))) continue;
+    AppendMenuW(add, MF_STRING, kFirstRunning + i, running[i].name.c_str());
+    listed = true;
+  }
+  if (listed) AppendMenuW(add, MF_SEPARATOR, 0, nullptr);
+  AppendMenuW(add, MF_STRING, kBrowse, L"Browse for a program\u2026");
+  const bool full = s.apps.size() >= kMaxAppProfiles;
+  AppendMenuW(menu, MF_POPUP | (full ? MF_GRAYED : 0), reinterpret_cast<UINT_PTR>(add),
+              L"Use different actions in an app");
+  if (state_.profile >= 0) {
+    const std::wstring remove =
+        L"Remove the settings for " + widen(s.apps[state_.profile].name);
+    AppendMenuW(menu, MF_STRING, kRemove, remove.c_str());
+  }
+
+  const float scale = dpi_ / 96.0f;
+  POINT at{static_cast<LONG>(profileButton_->rect.right() * scale),
+           static_cast<LONG>((profileButton_->rect.bottom() + 4 - scrollY_) * scale)};
+  ClientToScreen(hwnd_, &at);
+  const UINT command = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTALIGN | TPM_TOPALIGN,
+                                        at.x, at.y, hwnd_, nullptr);
+  DestroyMenu(menu);  // and the submenu with it
+
+  if (command == kAll) {
+    setProfile(-1);
+  } else if (command >= kFirstProfile && command < kFirstProfile + s.apps.size()) {
+    setProfile(static_cast<int>(command - kFirstProfile));
+  } else if (command >= kFirstRunning && command < kFirstRunning + running.size()) {
+    addProfile(running[command - kFirstRunning].path);
+  } else if (command == kBrowse) {
+    wchar_t file[MAX_PATH] = L"";
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof ofn;
+    ofn.hwndOwner = hwnd_;
+    ofn.lpstrFilter = L"Programs (*.exe)\0*.exe\0";
+    ofn.lpstrFile = file;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrTitle = L"Choose a program";
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY;
+    if (GetOpenFileNameW(&ofn)) addProfile(file);
+  } else if (command == kRemove && state_.profile >= 0) {
+    state_.settings.apps.erase(state_.settings.apps.begin() + state_.profile);
+    setProfile(-1);
+    commit();
   }
 }
 

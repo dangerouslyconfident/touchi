@@ -41,6 +41,16 @@ struct SettingsState {
   Edge selected = Edge::Left;
   bool appDark = false;
   RECT screen{0, 0, 1920, 1080};  // the window's monitor in DIPs, for the popup preview
+  int profile = -1;  // the app profile being edited on the Edges page; -1 = the main edges
+
+  EdgeSet& editEdges() {
+    return profile >= 0 && profile < static_cast<int>(settings.apps.size())
+               ? settings.apps[profile].edges
+               : settings.edges;
+  }
+  const EdgeSet& editEdges() const { return const_cast<SettingsState*>(this)->editEdges(); }
+  EdgeSettings& editEdge(Edge e) { return editEdges()[static_cast<int>(e)]; }
+  const EdgeSettings& editEdge(Edge e) const { return editEdges()[static_cast<int>(e)]; }
 };
 
 // The settings window: a sidebar of pages, drawn with Direct2D in the app's
@@ -53,6 +63,8 @@ class SettingsWindow : private ui::Host {
   // `visible` = false builds the window without showing it (for offscreen snapshots).
   void show(const Settings& settings, const PadInfo& pad, bool visible = true);
   void showPage(SettingsPage page);
+  // Shows an app profile's edges on the Edges page; -1 for the main ones.
+  void showProfile(int index) { setProfile(index); }
   void close();
   bool isOpen() const { return hwnd_ != nullptr; }
   HWND hwnd() const { return hwnd_; }
@@ -98,6 +110,9 @@ class SettingsWindow : private ui::Host {
   void select(Edge edge);
   void setAction(Action action);
   void startTry();
+  void showProfileMenu();
+  void addProfile(const std::wstring& exePath);
+  void setProfile(int index);
   void tryTick();
   bool pickColor(uint32_t& rgb);
 
@@ -113,7 +128,7 @@ class SettingsWindow : private ui::Host {
   void moveFocus(bool forward);
   void scrollBy(float dy);
   float dip(int px) const { return px * 96.0f / dpi_; }
-  EdgeSettings& edge() { return state_.settings.edge(state_.selected); }
+  EdgeSettings& edge() { return state_.editEdge(state_.selected); }
   PopupSettings& popup() { return state_.settings.popup; }
 
   HINSTANCE instance_;
@@ -166,6 +181,10 @@ class SettingsWindow : private ui::Host {
   ui::Slider* sensitivity_ = nullptr;
   ui::Label* invertLabel_ = nullptr;
   ui::Toggle* invert_ = nullptr;
+  ui::Label* speedLabel_ = nullptr;
+  ui::Label* speedDescription_ = nullptr;
+  ui::Toggle* speed_ = nullptr;
+  ui::Button* profileButton_ = nullptr;
   ui::Label* keyForwardLabel_ = nullptr;
   ui::KeyField* keyForward_ = nullptr;
   ui::Label* keyBackwardLabel_ = nullptr;

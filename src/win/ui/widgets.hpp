@@ -142,6 +142,8 @@ class Button : public Widget {
   bool accent;
   wchar_t glyph;
   std::function<void()> onClick;
+  bool dropdown = false;  // opens a menu: text on the left, a chevron on the right
+  float maxTextWidth = 0; // longer text is cut short with an ellipsis; 0 = no limit
 };
 
 class Toggle : public Widget {

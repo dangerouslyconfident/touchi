@@ -211,4 +211,18 @@ void sendCtrlWheel(int notches) {
   SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(INPUT));
 }
 
+void sendKey(UINT vk, bool up) {
+  INPUT in = keyInput(vk, up);
+  SendInput(1, &in, sizeof in);
+}
+
+void sendWheel(int delta, bool horizontal) {
+  if (delta == 0) return;
+  INPUT in{};
+  in.type = INPUT_MOUSE;
+  in.mi.dwFlags = horizontal ? MOUSEEVENTF_HWHEEL : MOUSEEVENTF_WHEEL;
+  in.mi.mouseData = static_cast<DWORD>(delta);
+  SendInput(1, &in, sizeof in);
+}
+
 }  // namespace touchi

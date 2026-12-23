@@ -55,7 +55,9 @@ void InputService::applySettings(const Settings& settings) {
 
 void InputService::run(Settings initial) {
   settings_ = initial;
-  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+  // Windows waits on this thread for every mouse move while the hook is in;
+  // the higher priority keeps that wait short even when the machine is busy.
+  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
 
   HINSTANCE instance = GetModuleHandleW(nullptr);
   WNDCLASSEXW wc{};
@@ -111,10 +113,10 @@ LRESULT InputService::handle(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     case WM_INPUT: {
       const auto input = reader_.onRawInput(
           reinterpret_cast<HRAWINPUT>(lParam),
-          [this](const TouchpadInfo& pad, const TouchFrame& frame) { onFrame(pad, frame); });
+          [this](const TouchpadInfo& info, const TouchFrame& frame) { onFrame(info, frame); });
       if (input == TouchpadReader::Input::KeyPress) {
         lastTypingMs_ = nowMs();
-        for (auto& [device, engine] : engines_) engine.noteTyping(lastTypingMs_);
+        for (auto& [device, pad] : pads_) pad.engine.noteTyping(lastTypingMs_);
       }
       break;  // DefWindowProc must still see WM_INPUT to clean up
     }
@@ -122,13 +124,13 @@ LRESULT InputService::handle(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     case WM_INPUT_DEVICE_CHANGE: {
       HANDLE device = reinterpret_cast<HANDLE>(lParam);
       if (wParam == GIDC_REMOVAL) {
-        auto it = engines_.find(device);
-        if (it != engines_.end()) {
-          TouchpadInfo pad;
-          if (const TouchpadInfo* known = reader_.info(device)) pad = *known;
-          pad.handle = device;
-          apply(it->second.reset(), pad);
-          engines_.erase(it);
+        auto it = pads_.find(device);
+        if (it != pads_.end()) {
+          TouchpadInfo info;
+          if (const TouchpadInfo* known = reader_.info(device)) info = *known;
+          info.handle = device;
+          apply(it->second.engine.reset(), info, it->second);
+          pads_.erase(it);
         }
         reader_.forget(device);
       }
@@ -138,8 +140,14 @@ LRESULT InputService::handle(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 
     case WM_TOUCHI_SETTINGS: {
       std::unique_ptr<Settings> s(reinterpret_cast<Settings*>(lParam));
-      settings_ = *s;
-      for (auto& [device, engine] : engines_) engine.setSettings(settings_);
+      settings_ = std::move(*s);
+      // Profiles may have moved in memory: point every touchpad at the new copy.
+      const EdgeSet& edges = settings_.edgesFor(settings_.apps.empty() ? "" : foreground_.exe());
+      for (auto& [device, pad] : pads_) {
+        pad.engine.setSettings(settings_);
+        pad.engine.setEdges(edges);
+        pad.edges = &edges;
+      }
       watchKeyboard();
       return 0;
     }
@@ -155,51 +163,60 @@ LRESULT InputService::handle(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
   return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
-void InputService::onFrame(const TouchpadInfo& pad, const TouchFrame& frame) {
-  auto [it, inserted] = engines_.try_emplace(pad.handle);
-  GestureEngine& engine = it->second;
-  if (inserted) {
-    engine.setSettings(settings_);
-    engine.noteTyping(lastTypingMs_);
-  }
-  apply(engine.update(frame.contacts, frame.button, pad.size, nowMs()), pad);
-  if (live_) postLive(pad, frame, engine);
+// Before a touch that may start a gesture: use the edges of the app in front.
+void InputService::pickEdges(Pad& pad) {
+  const EdgeSet* want =
+      settings_.apps.empty() ? &settings_.edges : &settings_.edgesFor(foreground_.exe());
+  if (want == pad.edges) return;
+  pad.engine.setEdges(*want);
+  pad.edges = want;
 }
 
-void InputService::apply(const EngineResult& result, const TouchpadInfo& pad) {
-  // With two touchpads, only the one holding the cursor may let it go.
-  if (guardOwner_ == nullptr || guardOwner_ == pad.handle) {
-    guard_.update(result.suppressPointer, result.releasePointer);
-    guardOwner_ = result.suppressPointer ? pad.handle : nullptr;
-  }
-  for (const GestureEvent& e : result.events) onEvent(e, pad);
-}
-
-void InputService::onEvent(const GestureEvent& event, const TouchpadInfo& pad) {
-  ActionCommand c;
-  if (!actions_.onEvent(event, settings_, pad.size, c)) return;
-  switch (c.kind) {
-    case ActionCommand::Kind::BeginLevel: {
+// Volume and brightness take a moment to open (brightness up to tens of
+// milliseconds): start on it while the engine is still deciding.
+void InputService::prepare(const Pad& pad) {
+  for (Edge e : kAllEdges) {
+    const Action action = (*pad.edges)[static_cast<int>(e)].action;
+    if (pad.engine.candidateFor(e) && isContinuous(action)) {
       POINT cursor{};
-      GetCursorPos(&cursor);  // picks which display's brightness to change
-      worker_.beginLevel(c.gesture, c.action, c.edge, cursor);
-      break;
-    }
-    case ActionCommand::Kind::Level:
-      worker_.updateLevel(c.gesture, c.change);
-      break;
-    case ActionCommand::Kind::EndLevel:
-      worker_.endLevel(c.gesture);
-      break;
-    case ActionCommand::Kind::CancelLevel:
-      worker_.cancelLevel(c.gesture);
-      break;
-    case ActionCommand::Kind::Step: {
-      const EdgeSettings& edge = settings_.edge(c.edge);
-      worker_.step(c.action, c.edge, c.steps, c.net, edge.keyForward, edge.keyBackward);
-      break;
+      GetCursorPos(&cursor);
+      worker_.prepare(action, cursor);
+      return;  // one level at a time: corners rarely have two
     }
   }
+}
+
+void InputService::onFrame(const TouchpadInfo& info, const TouchFrame& frame) {
+  auto [it, inserted] = pads_.try_emplace(info.handle);
+  Pad& pad = it->second;
+  if (inserted) {
+    pad.engine.setSettings(settings_);
+    pad.edges = &settings_.edges;
+    pad.engine.noteTyping(lastTypingMs_);
+  }
+  if (pad.engine.state() == GestureEngine::State::Idle && !frame.contacts.empty()) pickEdges(pad);
+  const EngineResult result = pad.engine.update(frame.contacts, frame.button, info.size, nowMs());
+  if (result.candidateStarted) prepare(pad);
+  apply(result, info, pad);
+  if (live_) postLive(info, frame, pad.engine);
+}
+
+void InputService::apply(const EngineResult& result, const TouchpadInfo& info, Pad& pad) {
+  // With two touchpads, only the one holding the cursor may let it go.
+  if (guardOwner_ == nullptr || guardOwner_ == info.handle) {
+    guard_.update(result.suppressPointer, result.releasePointer);
+    guardOwner_ = result.suppressPointer ? info.handle : nullptr;
+  }
+  for (const GestureEvent& e : result.events) onEvent(e, info, pad);
+}
+
+void InputService::onEvent(const GestureEvent& event, const TouchpadInfo& info, Pad& pad) {
+  const EdgeSet& edges = pad.edges ? *pad.edges : settings_.edges;
+  ActionCommand c;
+  if (!actions_.onEvent(event, edges, info.size, c)) return;
+  POINT cursor{};
+  if (c.kind == ActionCommand::Kind::BeginLevel) GetCursorPos(&cursor);  // picks the display
+  worker_.perform(c, edges[static_cast<int>(c.edge)], cursor);
 }
 
 void InputService::announcePad() {
@@ -210,13 +227,14 @@ void InputService::announcePad() {
       info->name = pad->name;
       info->size = pad->size;
       info->sizeMeasured = pad->sizeMeasured;
+      info->reportsSize = pad->hasContactSize;
       break;
     }
   }
   if (PostMessageW(ui_, WM_TOUCHI_PADINFO, 0, reinterpret_cast<LPARAM>(info.get()))) info.release();
 }
 
-void InputService::postLive(const TouchpadInfo& pad, const TouchFrame& frame,
+void InputService::postLive(const TouchpadInfo& info, const TouchFrame& frame,
                             const GestureEngine& engine) {
   const ULONGLONG now = GetTickCount64();
   const bool empty = frame.contacts.empty();
@@ -227,9 +245,13 @@ void InputService::postLive(const TouchpadInfo& pad, const TouchFrame& frame,
   lastLiveState_ = engine.state();
 
   auto live = std::make_unique<LiveFrame>();
-  live->size = pad.size;
+  live->size = info.size;
   live->contacts = frame.contacts;
-  for (Contact& c : live->contacts) c.palm = engine.isPalm(c);  // including palms seen earlier
+  live->resting.reserve(live->contacts.size());
+  for (Contact& c : live->contacts) {
+    c.palm = engine.isPalm(c);  // including palms seen earlier
+    live->resting.push_back(engine.isResting(c));
+  }
   live->candidate = engine.state() == GestureEngine::State::Candidate;
   live->active = engine.state() == GestureEngine::State::Active;
   live->edge = engine.activeEdge();

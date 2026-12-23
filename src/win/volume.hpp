@@ -12,6 +12,7 @@ class VolumeControl {
  public:
   ~VolumeControl();
   bool open(double& level, bool& muted);  // reads the current level, 0..1
+  bool read(double& level, bool& muted);  // the current level again, once open
   bool set(double level, bool unmute);
   bool setMute(bool muted);
   void close();

@@ -35,6 +35,7 @@ if(WIN32)
     src/win/actions.cpp
     src/win/autostart.cpp
     src/win/brightness.cpp
+    src/win/foreground.cpp
     src/win/input_service.cpp
     src/win/keys.cpp
     src/win/osd.cpp
@@ -52,7 +53,7 @@ if(WIN32)
     TOUCHI_VERSION="${PROJECT_VERSION}")
   target_link_libraries(touchi_win PUBLIC
     touchi_core hid setupapi ole32 oleaut32 uuid wbemuuid dxva2 dwmapi d2d1 dwrite
-    taskschd windowscodecs gdiplus comctl32 comdlg32 shcore shell32 user32 gdi32 advapi32)
+    taskschd windowscodecs gdiplus comctl32 comdlg32 shcore shell32 user32 gdi32 advapi32 version)
 
   configure_file(res/version.h.in ${CMAKE_BINARY_DIR}/generated/version.h @ONLY)
   add_executable(touchi WIN32 src/win/main.cpp res/app.rc)

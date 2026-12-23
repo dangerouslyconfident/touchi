@@ -52,9 +52,13 @@ DWORD hostedAppPid(HWND frame, DWORD framePid) {
   return search.found;
 }
 
-std::wstring programPath(HWND window, DWORD pid) {
+// `frameHost` is set when the window is a Store app's frame, which every Store
+// app shares: its process says nothing about which app is inside.
+std::wstring programPath(HWND window, DWORD pid, bool* frameHost = nullptr) {
   std::wstring path = processPath(pid);
-  if (endsWithFile(path, L"ApplicationFrameHost.exe")) {
+  const bool host = endsWithFile(path, L"ApplicationFrameHost.exe");
+  if (frameHost) *frameHost = host;
+  if (host) {
     if (const DWORD app = hostedAppPid(window, pid)) {
       std::wstring hosted = processPath(app);
       if (!hosted.empty()) path = std::move(hosted);
@@ -77,11 +81,13 @@ const std::string& ForegroundApp::exe() {
   DWORD pid = 0;
   if (window) GetWindowThreadProcessId(window, &pid);
   window_ = window;
-  // Same program, another window: nothing to look up. A Store app's frame
-  // can host a different app later, so those are always looked at.
-  if (pid != 0 && pid == pid_ && exe_ != "applicationframehost.exe") return exe_;
+  // Same program, another window: nothing to look up. Except for Store apps:
+  // all of their frames belong to one ApplicationFrameHost process, so each
+  // new frame window is looked into.
+  if (pid != 0 && pid == pid_ && !frameHost_) return exe_;
   pid_ = pid;
-  exe_ = pid ? exeKey(narrow(programPath(window, pid))) : std::string();
+  frameHost_ = false;
+  exe_ = pid ? exeKey(narrow(programPath(window, pid, &frameHost_))) : std::string();
   return exe_;
 }
 

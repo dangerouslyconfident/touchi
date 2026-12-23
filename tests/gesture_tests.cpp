@@ -332,6 +332,20 @@ void testRestingThumbDoesntBlockASwipe() {
   CHECK(d.count(GestureEvent::Type::End) == 1);
 }
 
+// One finger pauses, then a second lands on an edge and both scroll together:
+// that's a two-finger scroll, not a swipe. The paused finger has to count
+// again as soon as it moves, before the other could commit.
+void testTwoFingerScrollAfterAPause() {
+  for (double step : {0.1, 0.5, 1.5}) {  // slow, medium and quick scrolls, mm per frame
+    Driver d;
+    for (int i = 0; i < 65; ++i) d.frame({{7, 60, 50}});  // 520 ms still: resting
+    CHECK(d.engine.isResting({7, 60, 50}));
+    for (int i = 1; i <= 40; ++i) d.frame({{7, 60, 50 - i * step}, {1, 117, 50 - i * step}});
+    CHECK(d.events.empty());
+    CHECK(d.engine.state() != GestureEngine::State::Active);
+  }
+}
+
 void testFreshThumbStillBlocks() {
   Driver d;
   const Contact thumb{7, 60, 72};
@@ -860,6 +874,7 @@ int main() {
       {"speed is measured", testSpeedIsMeasured},
       {"resting thumb doesn't block a swipe", testRestingThumbDoesntBlockASwipe},
       {"fresh thumb still blocks", testFreshThumbStillBlocks},
+      {"two-finger scroll after a pause", testTwoFingerScrollAfterAPause},
       {"woken resting touch doesn't swipe", testWokenRestingTouchDoesntSwipe},
       {"big contact is a palm", testBigContactIsAPalm},
       {"candidate started once", testCandidateStartedOnce},

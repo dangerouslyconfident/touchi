@@ -63,7 +63,7 @@ void GestureEngine::updateTracks(const std::vector<Contact>& contacts, double no
 
     const double moved = std::hypot(c.x - t->anchorX, c.y - t->anchorY);
     if (t->resting) {
-      if (moved > tuning_.wakeMm) {
+      if (moved > std::min(tuning_.wakeMm, tuning_.commitMm * 0.75)) {
         t->resting = false;
         t->anchorX = c.x;
         t->anchorY = c.y;

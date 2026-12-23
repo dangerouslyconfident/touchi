@@ -102,10 +102,12 @@ class GestureEngine {
     // Contacts at least this big are palms, on touchpads that report sizes. 0 = off.
     double palmSizeMm = 25;
     // Another contact that stays within restingMoveMm for restingMs is resting:
-    // it is left out of the finger count until it moves wakeMm.
+    // it is left out of the finger count until it moves wakeMm. wakeMm must stay
+    // below commitMm: in a two-finger scroll that starts with one finger paused,
+    // that finger has to count again before the other can commit to a swipe.
     double restingMs = 400;
     double restingMoveMm = 1.5;
-    double wakeMm = 4;
+    double wakeMm = 2;
     // Dead band on the travel along the edge during a gesture.
     double jitterMm = 0.25;
     // How quickly the speed estimate follows the finger.

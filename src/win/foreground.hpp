@@ -18,6 +18,7 @@ class ForegroundApp {
  private:
   HWND window_ = nullptr;
   DWORD pid_ = 0;
+  bool frameHost_ = false;  // pid_ is ApplicationFrameHost, shared by every Store app
   std::string exe_;
 };
 

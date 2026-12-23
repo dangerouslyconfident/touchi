@@ -14,6 +14,7 @@
 #include "win/actions.hpp"
 #include "win/app_messages.hpp"
 #include "win/autostart.hpp"
+#include "win/folder_watcher.hpp"
 #include "win/gdiplus_inc.hpp"
 #include "win/input_service.hpp"
 #include "win/osd.hpp"
@@ -29,6 +30,8 @@ constexpr UINT_PTR kSaveTimer = 1;
 constexpr UINT kSaveDelayMs = 400;  // sliders fire constantly: write the file once they settle
 constexpr UINT_PTR kTrimTimer = 2;
 constexpr UINT kTrimDelayMs = 3000;
+constexpr UINT_PTR kReloadTimer = 3;
+constexpr UINT kReloadDelayMs = 250;  // editors may write a file in several goes
 
 enum MenuCommand : UINT { kMenuSettings = 1, kMenuEnabled, kMenuQuit };
 
@@ -38,6 +41,7 @@ struct Options {
   SettingsPage page = SettingsPage::Edges;
   DWORD replacePid = 0;       // a copy that is handing over to this one
   bool quit = false;          // close the running copy, then exit (used by the installer)
+  int setEnabled = -1;        // --disable / --enable / --toggle: 0, 1, 2
   bool uninstall = false;     // undo what this copy set up, then exit (used by the uninstaller)
 };
 
@@ -94,6 +98,14 @@ std::filesystem::path settingsFilePath(bool& moved) {
   return folder / L"settings.ini";
 }
 
+// "touchi --disable" and friends with no copy running: change the file.
+int setEnabledInFile(const std::filesystem::path& path, int how) {
+  Settings s = Settings::defaults();
+  loadSettings(path, s);
+  s.enabled = how == 2 ? !s.enabled : how == 1;
+  return saveSettings(path, s) ? 0 : 1;
+}
+
 class App {
  public:
   int run(HINSTANCE instance, const Options& options);
@@ -102,7 +114,8 @@ class App {
   static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
   LRESULT handle(UINT msg, WPARAM wParam, LPARAM lParam);
   void openSettings(SettingsPage page);
-  void changeSettings(const Settings& s);
+  void changeSettings(const Settings& s, bool save = true);
+  void reloadFromFile();
   void saveNow();
   void applyAppearance();
   bool setRunAsAdmin(bool on);
@@ -125,6 +138,8 @@ class App {
   std::unique_ptr<SettingsWindow> window_;
   TrayIcon tray_;
   Osd osd_;
+  FolderWatcher watcher_;
+  bool savePending_ = false;  // a change waits for kSaveTimer to be written
 };
 
 int App::run(HINSTANCE instance, const Options& options) {
@@ -168,7 +183,8 @@ int App::run(HINSTANCE instance, const Options& options) {
   taskbarCreated_ = RegisterWindowMessageW(L"TaskbarCreated");
   if (isElevated()) {
     // Explorer and a second launch run without admin rights; let their messages through.
-    for (UINT msg : {taskbarCreated_, WM_TOUCHI_SHOWSETTINGS, WM_TOUCHI_TRAY, WM_TOUCHI_QUIT})
+    for (UINT msg : {taskbarCreated_, WM_TOUCHI_SHOWSETTINGS, WM_TOUCHI_TRAY, WM_TOUCHI_QUIT,
+                     WM_TOUCHI_SETENABLED})
       ChangeWindowMessageFilterEx(hwnd_, msg, MSGFLT_ALLOW, nullptr);
   }
 
@@ -198,6 +214,8 @@ int App::run(HINSTANCE instance, const Options& options) {
                 L"touchi", MB_OK | MB_ICONERROR);
   }
   tray_.add(hwnd_, WM_TOUCHI_TRAY, tooltip(), !settings_.enabled);
+  // Hand edits to the settings file apply at once.
+  watcher_.start(path_.parent_path(), hwnd_, WM_TOUCHI_FILECHANGED);
   if (elevationDeclined) {
     tray_.notify(L"Running without admin rights",
                  L"Gestures that press keys won't reach apps running as administrator. You can "
@@ -250,6 +268,19 @@ LRESULT App::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
       DestroyWindow(hwnd_);
       return 0;
 
+    case WM_TOUCHI_FILECHANGED:
+      SetTimer(hwnd_, kReloadTimer, kReloadDelayMs, nullptr);  // once the writing settles
+      return 0;
+
+    case WM_TOUCHI_SETENABLED: {
+      Settings s = settings_;
+      s.enabled = wParam == 2 ? !s.enabled : wParam == 1;
+      changeSettings(s);
+      window_->setSettings(settings_);
+      saveNow();
+      return 0;
+    }
+
     case WM_TOUCHI_OSD: {
       OsdInfo info;
       if (worker_->takeOsd(info) && settings_.popup.show) osd_.show(info);
@@ -277,6 +308,10 @@ LRESULT App::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_TIMER:
       if (wParam == kSaveTimer) saveNow();
+      if (wParam == kReloadTimer) {
+        KillTimer(hwnd_, kReloadTimer);
+        reloadFromFile();
+      }
       if (wParam == kTrimTimer) {
         // touchi mostly waits in the background: hand back the memory that
         // starting up or the settings window used. It returns if it's needed.
@@ -298,6 +333,7 @@ LRESULT App::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
       break;
 
     case WM_DESTROY:
+      watcher_.stop();
       saveNow();
       window_->close();
       input_->stop();
@@ -314,11 +350,14 @@ void App::openSettings(SettingsPage page) {
   window_->show(settings_, pad_);
 }
 
-void App::changeSettings(const Settings& s) {
+void App::changeSettings(const Settings& s, bool save) {
   const bool enabledChanged = s.enabled != settings_.enabled;
   settings_ = s;
   input_->applySettings(settings_);
-  SetTimer(hwnd_, kSaveTimer, kSaveDelayMs, nullptr);
+  if (save) {
+    SetTimer(hwnd_, kSaveTimer, kSaveDelayMs, nullptr);
+    savePending_ = true;
+  }
   if (enabledChanged) updateTray();
   applyAppearance();
   if (!settings_.popup.show) osd_.hide();
@@ -326,7 +365,24 @@ void App::changeSettings(const Settings& s) {
 
 void App::saveNow() {
   KillTimer(hwnd_, kSaveTimer);
+  savePending_ = false;
   saveSettings(path_, settings_);
+}
+
+// The settings file changed on disk: someone edited it, or "touchi --disable"
+// ran while this copy was busy. Our own saves read back the same and change
+// nothing.
+void App::reloadFromFile() {
+  if (savePending_) return;  // ours is about to be written over it anyway
+  std::error_code ec;
+  if (std::filesystem::file_size(path_, ec) == 0 || ec) return;  // half-written, or gone
+  Settings loaded = Settings::defaults();
+  if (!loadSettings(path_, loaded)) return;
+  // Admin mode needs a restart and a prompt: only the settings window switches it.
+  loaded.runAsAdmin = settings_.runAsAdmin;
+  if (loaded == settings_) return;
+  changeSettings(loaded, false);  // leave the file as they wrote it
+  window_->setSettings(settings_);
 }
 
 void App::applyAppearance() {
@@ -454,11 +510,24 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         options.replacePid = static_cast<DWORD>(std::wcstoul(argv[++i], nullptr, 10));
       if (wcscmp(argv[i], L"--quit") == 0) options.quit = true;
       if (wcscmp(argv[i], L"--uninstall") == 0) options.uninstall = true;
+      if (wcscmp(argv[i], L"--disable") == 0) options.setEnabled = 0;
+      if (wcscmp(argv[i], L"--enable") == 0) options.setEnabled = 1;
+      if (wcscmp(argv[i], L"--toggle") == 0) options.setEnabled = 2;
     }
     LocalFree(argv);
   }
   if (options.uninstall) return touchi::uninstall();
   if (options.quit) return touchi::quitRunningCopy() ? 0 : 1;
+  // Gestures on or off from a script or shortcut: tell the running copy, or
+  // change the file for the next start.
+  if (options.setEnabled >= 0) {
+    if (HWND other = FindWindowW(touchi::kMainClass, nullptr)) {
+      PostMessageW(other, touchi::WM_TOUCHI_SETENABLED, static_cast<WPARAM>(options.setEnabled), 0);
+      return 0;
+    }
+    bool moved = false;
+    return touchi::setEnabledInFile(touchi::settingsFilePath(moved), options.setEnabled);
+  }
 
   // Taking over from a copy that's quitting (it relaunched itself as administrator).
   if (options.replacePid != 0) {

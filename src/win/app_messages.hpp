@@ -17,6 +17,8 @@ inline constexpr UINT WM_TOUCHI_OSD = WM_APP + 3;           // popup news: Actio
 inline constexpr UINT WM_TOUCHI_SHOWSETTINGS = WM_APP + 4;  // sent by a second launch
 inline constexpr UINT WM_TOUCHI_TRAY = WM_APP + 5;          // tray icon callback
 inline constexpr UINT WM_TOUCHI_QUIT = WM_APP + 6;          // sent by "touchi --quit" (the installer)
+inline constexpr UINT WM_TOUCHI_FILECHANGED = WM_APP + 7;   // something in the settings folder changed
+inline constexpr UINT WM_TOUCHI_SETENABLED = WM_APP + 8;    // "touchi --enable": WPARAM 0 off, 1 on, 2 toggle
 
 // Posted to the input thread's window.
 inline constexpr UINT WM_TOUCHI_SETTINGS = WM_APP + 20;  // Settings*

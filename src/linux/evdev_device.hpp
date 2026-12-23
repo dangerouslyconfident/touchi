@@ -41,6 +41,7 @@ class Touchpad {
   bool sizeMeasured() const { return parser_.sizeMeasured(); }
   int slots() const { return slots_; }
   bool reportsPalms() const { return hasToolType_; }
+  bool reportsSize() const { return hasTouchMajor_; }  // contact sizes, which help spot palms
 
   using FrameHandler = std::function<void(const std::vector<Contact>& contacts, bool button)>;
   // Reads everything waiting, calling onFrame after each complete frame.
@@ -55,6 +56,7 @@ class Touchpad {
   std::string path_, name_;
   int slots_ = 0;
   bool hasToolType_ = false;
+  bool hasTouchMajor_ = false;
   MtParser parser_;
 };
 

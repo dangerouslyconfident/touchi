@@ -4,7 +4,9 @@
 //   fake_input play          every scenario below, with pauses between them
 //   fake_input swipe         one swipe up the right edge
 //   fake_input latepalm      a swipe whose finger turns out to be a palm
-//   fake_input listen SECS   print the keys touchi's virtual keyboard presses
+//   fake_input listen SECS [mouse]
+//                            print the keys touchi's virtual keyboard presses and,
+//                            with "mouse", the wheel turns of its virtual mouse
 //
 // Needs write access to /dev/uinput (CI runs it with sudo). See e2e.sh.
 #include <fcntl.h>
@@ -217,25 +219,30 @@ int one(void (*scenario)(Touchpad&)) {
   return 0;
 }
 
-// Prints the keys pressed on touchi's virtual keyboard.
-int listen(int seconds) {
-  int fd = -1;
-  for (int attempt = 0; attempt < 50 && fd < 0; ++attempt) {
-    for (int i = 0; i < 64 && fd < 0; ++i) {
+// Opens the input device called `wanted`, waiting up to 5 s for it to appear.
+int openNamed(const char* wanted) {
+  for (int attempt = 0; attempt < 50; ++attempt) {
+    for (int i = 0; i < 64; ++i) {
       const std::string path = "/dev/input/event" + std::to_string(i);
       const int f = open(path.c_str(), O_RDONLY | O_NONBLOCK);
       if (f < 0) continue;
       char name[256] = {};
       ioctl(f, EVIOCGNAME(sizeof name - 1), name);
-      if (std::strcmp(name, "touchi virtual keyboard") == 0) fd = f;
-      else close(f);
+      if (std::strcmp(name, wanted) == 0) return f;
+      close(f);
     }
-    if (fd < 0) sleepMs(100);
+    sleepMs(100);
   }
-  if (fd < 0) {
-    std::fprintf(stderr, "fake_input: touchi's virtual keyboard isn't there\n");
-    return 1;
-  }
+  std::fprintf(stderr, "fake_input: %s isn't there\n", wanted);
+  return -1;
+}
+
+// Prints the keys pressed on touchi's virtual keyboard, and the wheel turns of
+// its virtual mouse.
+int listen(int seconds, bool withMouse) {
+  const int fd = openNamed("touchi virtual keyboard");
+  const int mouse = withMouse ? openNamed("touchi virtual mouse") : -1;
+  if (fd < 0 || (withMouse && mouse < 0)) return 1;
   std::printf("listening\n");
   std::fflush(stdout);
   timespec start{};
@@ -246,14 +253,17 @@ int listen(int seconds) {
     const long left = seconds * 1000L - ((now.tv_sec - start.tv_sec) * 1000L +
                                          (now.tv_nsec - start.tv_nsec) / 1000000L);
     if (left <= 0) break;
-    pollfd p{fd, POLLIN, 0};
-    if (poll(&p, 1, static_cast<int>(left)) <= 0) continue;
+    pollfd p[2] = {{fd, POLLIN, 0}, {mouse, POLLIN, 0}};
+    if (poll(p, mouse >= 0 ? 2 : 1, static_cast<int>(left)) <= 0) continue;
     input_event e{};
     while (read(fd, &e, sizeof e) == static_cast<ssize_t>(sizeof e))
       if (e.type == EV_KEY) std::printf("key %d %d\n", e.code, e.value);
+    while (mouse >= 0 && read(mouse, &e, sizeof e) == static_cast<ssize_t>(sizeof e))
+      if (e.type == EV_REL) std::printf("rel %d %d\n", e.code, e.value);
     std::fflush(stdout);
   }
   close(fd);
+  if (mouse >= 0) close(mouse);
   return 0;
 }
 
@@ -264,7 +274,8 @@ int main(int argc, char** argv) {
   if (command == "play") return play();
   if (command == "swipe") return one(swipe);
   if (command == "latepalm") return one(latePalm);
-  if (command == "listen" && argc > 2) return listen(std::atoi(argv[2]));
-  std::fprintf(stderr, "usage: fake_input play | swipe | latepalm | listen SECONDS\n");
+  if (command == "listen" && argc > 2)
+    return listen(std::atoi(argv[2]), argc > 3 && std::strcmp(argv[3], "mouse") == 0);
+  std::fprintf(stderr, "usage: fake_input play | swipe | latepalm | listen SECONDS [mouse]\n");
   return 2;
 }

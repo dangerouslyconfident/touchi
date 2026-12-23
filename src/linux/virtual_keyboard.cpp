@@ -188,4 +188,79 @@ void VirtualKeyboard::press(int code, int times) {
   press(combo, times);
 }
 
+void VirtualKeyboard::hold(int code, bool down) {
+  if (fd_ < 0 || code == 0) return;
+  emit(EV_KEY, code, down ? 1 : 0);
+  emit(EV_SYN, SYN_REPORT, 0);
+}
+
+bool VirtualMouse::open(std::string& error) {
+  if (fd_ >= 0) return true;
+  const int fd = ::open("/dev/uinput", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+  if (fd < 0) {
+    error = std::string("can't open /dev/uinput: ") + std::strerror(errno);
+    return false;
+  }
+  // Pointer motion and a button too: without them udev and libinput don't
+  // take it for a mouse, and its wheel would be ignored. It never moves.
+  bool ok = ioctl(fd, UI_SET_EVBIT, EV_REL) == 0 && ioctl(fd, UI_SET_EVBIT, EV_KEY) == 0 &&
+            ioctl(fd, UI_SET_EVBIT, EV_SYN) == 0 && ioctl(fd, UI_SET_KEYBIT, BTN_LEFT) == 0 &&
+            ioctl(fd, UI_SET_KEYBIT, BTN_RIGHT) == 0;
+  for (int code : {REL_X, REL_Y, REL_WHEEL, REL_HWHEEL})
+    ok = ok && ioctl(fd, UI_SET_RELBIT, code) == 0;
+#ifdef REL_WHEEL_HI_RES
+  for (int code : {REL_WHEEL_HI_RES, REL_HWHEEL_HI_RES})
+    ok = ok && ioctl(fd, UI_SET_RELBIT, code) == 0;
+#endif
+  uinput_setup setup{};
+  setup.id.bustype = BUS_VIRTUAL;
+  setup.id.vendor = 0x7463;
+  setup.id.product = 0x0002;
+  setup.id.version = 1;
+  std::strncpy(setup.name, kName, UINPUT_MAX_NAME_SIZE - 1);
+  ok = ok && ioctl(fd, UI_DEV_SETUP, &setup) == 0 && ioctl(fd, UI_DEV_CREATE) == 0;
+  if (!ok) {
+    error = std::string("can't create the virtual mouse: ") + std::strerror(errno);
+    ::close(fd);
+    return false;
+  }
+  fd_ = fd;
+  return true;
+}
+
+void VirtualMouse::close() {
+  if (fd_ < 0) return;
+  ioctl(fd_, UI_DEV_DESTROY);
+  ::close(fd_);
+  fd_ = -1;
+}
+
+void VirtualMouse::emit(int type, int code, int value) {
+  input_event ev{};
+  ev.type = static_cast<__u16>(type);
+  ev.code = static_cast<__u16>(code);
+  ev.value = value;
+  [[maybe_unused]] const ssize_t written = write(fd_, &ev, sizeof ev);
+}
+
+void VirtualMouse::scroll(double notches, bool horizontal) {
+  if (fd_ < 0) return;
+  const int w = horizontal ? 1 : 0;
+  pending_[w] += notches * 120;  // 120 units to a notch, as the kernel counts them
+  const int units = static_cast<int>(pending_[w]);  // toward zero: the rest waits
+  if (units == 0) return;
+  pending_[w] -= units;
+#ifdef REL_WHEEL_HI_RES
+  emit(EV_REL, horizontal ? REL_HWHEEL_HI_RES : REL_WHEEL_HI_RES, units);
+#endif
+  // Programs that only know whole notches get one each time 120 units add up.
+  sinceNotch_[w] += units;
+  const int whole = sinceNotch_[w] / 120;
+  if (whole != 0) {
+    emit(EV_REL, horizontal ? REL_HWHEEL : REL_WHEEL, whole);
+    sinceNotch_[w] -= whole * 120;
+  }
+  emit(EV_SYN, SYN_REPORT, 0);
+}
+
 }  // namespace touchi

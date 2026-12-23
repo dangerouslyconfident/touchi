@@ -139,9 +139,15 @@ std::unique_ptr<Touchpad> Touchpad::open(const std::string& path, std::string& e
   pad->path_ = path;
   pad->name_ = deviceName(fd);
   pad->slots_ = std::max(1, slot.maximum + 1);
-  pad->hasToolType_ = eventBits(fd, EV_ABS, ABS_MAX + 1).has(ABS_MT_TOOL_TYPE);
+  const Bits abs = eventBits(fd, EV_ABS, ABS_MAX + 1);
+  pad->hasToolType_ = abs.has(ABS_MT_TOOL_TYPE);
+  input_absinfo major{};
+  pad->hasTouchMajor_ = abs.has(ABS_MT_TOUCH_MAJOR) &&
+                        ioctl(fd, EVIOCGABS(ABS_MT_TOUCH_MAJOR), &major) >= 0 && major.maximum > major.minimum;
   pad->parser_.configure({x.minimum, x.maximum, x.resolution}, {y.minimum, y.maximum, y.resolution},
-                         pad->slots_, slot.value);
+                         pad->slots_, slot.value,
+                         pad->hasTouchMajor_ ? evdev::Axis{major.minimum, major.maximum, major.resolution}
+                                             : evdev::Axis{});
   pad->resync();  // fingers may already be down
   return pad;
 }
@@ -152,7 +158,8 @@ Touchpad::~Touchpad() {
 
 void Touchpad::resync() {
   // EVIOCGMTSLOTS fills one value per slot after the code it was asked for.
-  std::vector<int32_t> ids(1 + slots_), xs(1 + slots_), ys(1 + slots_), tools(1 + slots_, 0);
+  std::vector<int32_t> ids(1 + slots_), xs(1 + slots_), ys(1 + slots_), tools(1 + slots_, 0),
+      majors(1 + slots_, 0);
   auto query = [this](std::vector<int32_t>& v, uint32_t code) {
     v[0] = static_cast<int32_t>(code);
     return ioctl(fd_, EVIOCGMTSLOTS(v.size() * sizeof(int32_t)), v.data()) >= 0;
@@ -161,8 +168,9 @@ void Touchpad::resync() {
       !query(ys, ABS_MT_POSITION_Y))
     return;
   if (hasToolType_ && !query(tools, ABS_MT_TOOL_TYPE)) std::fill(tools.begin(), tools.end(), 0);
+  if (hasTouchMajor_ && !query(majors, ABS_MT_TOUCH_MAJOR)) std::fill(majors.begin(), majors.end(), 0);
   for (int i = 0; i < slots_; ++i)
-    parser_.setSlot(i, ids[1 + i], xs[1 + i], ys[1 + i], tools[1 + i] == kMtToolPalm);
+    parser_.setSlot(i, ids[1 + i], xs[1 + i], ys[1 + i], tools[1 + i] == kMtToolPalm, majors[1 + i]);
 
   input_absinfo slot{};
   if (ioctl(fd_, EVIOCGABS(ABS_MT_SLOT), &slot) >= 0) parser_.setCurrentSlot(slot.value);

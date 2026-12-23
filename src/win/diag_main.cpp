@@ -27,12 +27,15 @@
 #include <cstdlib>
 #include <cstring>
 #include <cwchar>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
 #include "core/gesture.hpp"
 #include "win/autostart.hpp"
 #include "win/brightness.hpp"
+#include "win/folder_watcher.hpp"
 #include "win/foreground.hpp"
 #include "win/gdiplus_inc.hpp"
 #include "win/osd.hpp"
@@ -585,6 +588,53 @@ int installerArt(const std::wstring& dir) {
   return ok ? 0 : 1;
 }
 
+// Checks that a change to the settings file reaches the app: writes one in a
+// scratch folder and waits for the folder watcher's message.
+int watchTest() {
+  wchar_t temp[MAX_PATH];
+  GetTempPathW(MAX_PATH, temp);
+  const std::filesystem::path folder =
+      std::filesystem::path(temp) / (L"touchi-watch-test-" + std::to_wstring(GetCurrentProcessId()));
+  std::error_code ec;
+  std::filesystem::create_directories(folder, ec);
+  const std::filesystem::path file = folder / L"settings.ini";
+  HWND window = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
+  constexpr UINT kChanged = WM_APP + 7;
+  auto waitFor = [&](int ms) {
+    const double until = steadyMs() + ms;
+    MSG msg;
+    while (steadyMs() < until) {
+      while (PeekMessageW(&msg, window, kChanged, kChanged, PM_REMOVE))
+        if (msg.message == kChanged) return true;
+      Sleep(5);
+    }
+    return false;
+  };
+  FolderWatcher watcher;
+  const bool started = watcher.start(folder, window, kChanged);
+  Settings s = Settings::defaults();
+  s.enabled = false;
+  const double start = steadyMs();
+  saveSettings(file, s);  // written beside, then renamed over: as the app does
+  const bool sawSave = waitFor(2000);
+  const double latency = steadyMs() - start;
+  waitFor(100);  // the rest of that save's notifications
+  {
+    std::ofstream edit(file, std::ios::app);  // a hand edit
+    edit << "\n# edited\n";
+  }
+  const bool sawEdit = waitFor(2000);
+  Settings back = Settings::defaults();
+  const bool readBack = loadSettings(file, back) && !back.enabled;
+  watcher.stop();
+  DestroyWindow(window);
+  std::filesystem::remove_all(folder, ec);
+  std::printf("watch %s, save noticed %s (%.0f ms), edit noticed %s, read back %s\n",
+              started ? "ok" : "FAILED", sawSave ? "yes" : "NO", latency, sawEdit ? "yes" : "NO",
+              readBack ? "ok" : "FAILED");
+  return started && sawSave && sawEdit && readBack ? 0 : 1;
+}
+
 // Times the hot paths: reading touchpad reports, the gesture engine, finding
 // the app in front, and opening the volume and brightness controls.
 int bench() {
@@ -691,6 +741,7 @@ int wmain(int argc, wchar_t** argv) {
   if (command == L"installer-art" && argc > 2) return installerArt(argv[2]);
   if (command == L"task-test") return taskTest();
   if (command == L"bench") return bench();
+  if (command == L"watch-test") return watchTest();
   if (command == L"ui" && argc > 2) return uiTest(argv[2], argc, argv);
   std::printf(
       "usage: touchi-diag [info | live [seconds] | icon <file.ico> |\n"

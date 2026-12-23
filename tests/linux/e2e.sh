@@ -26,6 +26,27 @@ expect() {  # expect <description> <actual> <op> <wanted>
   results+="$line%0A"
 }
 count() { grep -c -- "$1" "$2" || true; }
+# Adds up the values of one relative axis in a listen log: sum_rel <code> <file>
+sum_rel() { awk -v c="$1" '$1 == "rel" && $2 == c { s += $3 } END { print s + 0 }' "$2"; }
+
+# run_case <name> <settings> <listen args> <fake_input scenarios...>
+# Runs touchi with the settings, plays the scenarios and keeps what its
+# virtual devices sent in $work/<name>.keys.
+run_case() {
+  local name=$1 settings=$2 listen=$3; shift 3
+  printf '%s\n' "$settings" > "$work/$name.ini"
+  "$build/touchi" --config "$work/$name.ini" > "$work/$name.log" 2>&1 &
+  local run=$!; pids+=("$run")
+  sleep 1
+  # shellcheck disable=SC2086
+  "$build/fake_input" listen $listen > "$work/$name.keys" &
+  local listener=$!; pids+=("$listener")
+  sleep 0.5
+  for scenario in "$@"; do "$build/fake_input" "$scenario"; done
+  wait "$listener" || true
+  kill -TERM "$run"; wait "$run" || true
+  cat "$work/$name.log"
+}
 
 echo "--- live: the gesture engine on evdev input"
 "$build/touchi" --live 12 --config "$work/live.ini" > "$work/live.log" 2>&1 &
@@ -41,8 +62,9 @@ expect "the other two end normally"      "$(count ' END ' "$work/live.log")" -eq
 expect "palms are recognised"            "$(count ') palm' "$work/live.log")" -ge 1
 expect "typing is noticed"               "$(count '(typing' "$work/live.log")" -ge 1
 expect "unplugging is noticed"           "$(count 'went away' "$work/live.log")" -ge 1
+expect "finger speed is measured"        "$(count ' mm/s' "$work/live.log")" -ge 10
 
-echo "--- run: keys pressed on the virtual keyboard"
+echo "--- run: volume keys, and undoing a palm"
 "$build/touchi" --config "$work/run.ini" > "$work/run.log" 2>&1 &
 run=$!; pids+=("$run")
 sleep 1
@@ -61,6 +83,43 @@ expect "volume up: 40 mm swipe (12) + 20 mm before the palm (6)" "$up" -ge 16
 expect "the palm's presses are undone"   "$down" -ge 5
 expect "...and only the palm's"          "$down" -le 7
 expect "every press is released"         "$(count '^key 115 0$' "$work/keys.log")" -eq "$up"
+expect "no virtual mouse unless an edge scrolls" "$(count 'virtual mouse' "$work/run.log")" -eq 0
+
+echo "--- scroll: a 40 mm swipe up at 5 mm a notch"
+run_case scroll $'[right]\naction = scroll\nstep_mm = 5' "5 mouse" swipe
+wheel=$(sum_rel 8 "$work/scroll.keys")     # REL_WHEEL
+hires=$(sum_rel 11 "$work/scroll.keys")    # REL_WHEEL_HI_RES
+# 40 mm is 8 notches; rounding in the finger's path can leave the last one a hair short.
+expect "the page follows the finger: about 8 notches down" "$wheel" -le -7
+expect "...and no more"                  "$wheel" -ge -8
+expect "smoothly, in high-resolution steps" "$hires" -le -950
+expect "...adding up to 8 notches"        "$hires" -ge -960
+expect "in more than whole notches"      "$(count '^rel 11 ' "$work/scroll.keys")" -gt 8
+
+echo "--- apps: Alt held through the swipe, Tab for every 12 mm"
+run_case apps $'[right]\naction = apps\nstep_mm = 12' "5" swipe
+expect "Alt goes down once"              "$(count '^key 56 1$' "$work/apps.keys")" -eq 1
+expect "Tab three times"                 "$(count '^key 15 1$' "$work/apps.keys")" -eq 3
+expect "Alt comes back up"               "$(count '^key 56 0$' "$work/apps.keys")" -eq 1
+expect "...after the last Tab"           "$(tail -n 1 "$work/apps.keys")" == "key 56 0"
+expect "nothing else is pressed"         "$(grep -c '^key' "$work/apps.keys")" -eq 8
+
+echo "--- apps: a palm cancels with Esc"
+run_case appspalm $'[right]\naction = apps\nstep_mm = 6' "5" latepalm
+expect "Esc before letting go"           "$(count '^key 1 1$' "$work/appspalm.keys")" -eq 1
+expect "Alt comes back up"               "$(count '^key 56 0$' "$work/appspalm.keys")" -eq 1
+
+echo "--- desktops: Ctrl+Alt+Right in GNOME"
+XDG_CURRENT_DESKTOP=GNOME run_case desktops $'[right]\naction = desktops\nstep_mm = 25' "5" swipe
+expect "Ctrl"                            "$(count '^key 29 1$' "$work/desktops.keys")" -eq 1
+expect "Alt"                             "$(count '^key 56 1$' "$work/desktops.keys")" -eq 1
+expect "Right, once for 40 mm"           "$(count '^key 106 1$' "$work/desktops.keys")" -eq 1
+
+echo "--- toggle: gestures off from the command line"
+"$build/touchi" --config "$work/run.ini" --disable
+expect "the file says off"               "$(count '^enabled = false' "$work/run.ini")" -eq 1
+"$build/touchi" --config "$work/run.ini" --toggle
+expect "toggled back on"                 "$(count '^enabled = true' "$work/run.ini")" -eq 1
 
 echo
 # On GitHub Actions, also show the results on the run's page.

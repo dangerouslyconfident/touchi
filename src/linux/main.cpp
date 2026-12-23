@@ -3,6 +3,7 @@
 //   touchi                 run (in the foreground; the systemd user service starts it at sign-in)
 //   touchi --list          the touchpads and keyboards touchi can see, and whether it can send keys
 //   touchi --live [secs]   print contacts and the gestures they make; nothing is sent
+//   touchi --enable / --disable / --toggle   switch gestures on or off; a running copy follows
 //   touchi --config FILE   use FILE instead of ~/.config/touchi/settings.ini
 //   touchi --version
 //
@@ -21,6 +22,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <cstdarg>
 #include <cstdio>
@@ -76,20 +79,46 @@ fs::path defaultConfigPath() {
   return "settings.ini";
 }
 
-// Carries out gesture commands by pressing keys.
+// Ctrl+Alt+arrows switch workspaces in GNOME, Cinnamon, Xfce and MATE;
+// KDE Plasma uses Meta+Ctrl+arrows.
+LinuxKeyCombo desktopKeys(bool forward) {
+  static const bool kde = [] {
+    const char* desktop = std::getenv("XDG_CURRENT_DESKTOP");
+    std::string d = desktop ? desktop : "";
+    for (char& c : d) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return d.find("kde") != std::string::npos;
+  }();
+  LinuxKeyCombo k;
+  k.code = forward ? KEY_RIGHT : KEY_LEFT;
+  k.ctrl = true;
+  (kde ? k.super : k.alt) = true;
+  return k;
+}
+
+// Carries out gesture commands by pressing keys and turning a wheel.
 class KeyActions {
  public:
-  explicit KeyActions(VirtualKeyboard& keys) : keys_(keys) {}
-  void run(const ActionCommand& c, const Settings& settings);
+  KeyActions(VirtualKeyboard& keys, VirtualMouse& mouse) : keys_(keys), mouse_(mouse) {}
+  void run(const ActionCommand& c, const EdgeSettings& edge);
+  // While the app switcher holds Alt: how long until it should give up on a
+  // lost gesture end and let go (see expire); -1 when nothing is held.
+  int msUntilExpiry() const;
+  void expire();
+  void releaseAll();
 
  private:
   void levelPresses(int presses);
 
   VirtualKeyboard& keys_;
+  VirtualMouse& mouse_;
   uint64_t gesture_ = 0;
   Action action_ = Action::None;
   int sent_ = 0;  // volume/brightness presses so far in this gesture, negative = down
+  bool altHeld_ = false;
+  double lastAltMs_ = 0;
 };
+
+constexpr double kSwitcherTimeoutMs = 4000;
 
 void KeyActions::levelPresses(int presses) {
   if (presses == 0) return;
@@ -100,7 +129,22 @@ void KeyActions::levelPresses(int presses) {
   sent_ += presses;
 }
 
-void KeyActions::run(const ActionCommand& c, const Settings& settings) {
+int KeyActions::msUntilExpiry() const {
+  if (!altHeld_) return -1;
+  return std::max(0, static_cast<int>(lastAltMs_ + kSwitcherTimeoutMs - nowMs()) + 1);
+}
+
+void KeyActions::expire() {
+  if (altHeld_ && nowMs() - lastAltMs_ >= kSwitcherTimeoutMs) releaseAll();
+}
+
+void KeyActions::releaseAll() {
+  if (!altHeld_) return;
+  keys_.hold(KEY_LEFTALT, false);
+  altHeld_ = false;
+}
+
+void KeyActions::run(const ActionCommand& c, const EdgeSettings& edge) {
   switch (c.kind) {
     case ActionCommand::Kind::BeginLevel:
       gesture_ = c.gesture;
@@ -120,6 +164,17 @@ void KeyActions::run(const ActionCommand& c, const Settings& settings) {
         gesture_ = 0;
       }
       break;
+    case ActionCommand::Kind::Scroll:
+      // The page follows the finger, as with two-finger scrolling: sliding
+      // up moves it up, which is the wheel turning down.
+      mouse_.scroll(-c.change, !runsVertically(c.edge));
+      break;
+    case ActionCommand::Kind::Finish:
+      if (c.action == Action::Apps && altHeld_) {
+        if (c.cancelled) keys_.press(KEY_ESC);
+        releaseAll();
+      }
+      break;
     case ActionCommand::Kind::Step: {
       const bool forward = c.steps > 0;
       const int count = std::abs(c.steps);
@@ -136,14 +191,26 @@ void KeyActions::run(const ActionCommand& c, const Settings& settings) {
           combo.shift = !forward;
           combo.code = KEY_TAB;
           break;
-        case Action::Keys: {
-          const EdgeSettings& e = settings.edge(c.edge);
-          if (!parseLinuxKeyCombo(forward ? e.keyForward : e.keyBackward, combo)) return;
+        case Action::Desktops:
+          combo = desktopKeys(forward);
           break;
-        }
+        case Action::Apps:
+          // Alt stays down while the finger slides, so the switcher stays open.
+          if (!altHeld_) {
+            keys_.hold(KEY_LEFTALT, true);
+            altHeld_ = true;
+          }
+          lastAltMs_ = nowMs();
+          combo.shift = !forward;
+          combo.code = KEY_TAB;
+          break;
+        case Action::Keys:
+          if (!parseLinuxKeyCombo(forward ? edge.keyForward : edge.keyBackward, combo)) return;
+          break;
         case Action::None:
         case Action::Volume:
         case Action::Brightness:
+        case Action::Scroll:
           return;
       }
       keys_.press(combo, count);
@@ -172,6 +239,7 @@ class Daemon {
   bool isOpen(const std::string& path) const;
   bool wantKeyboards() const;
   void updateKeyboards();
+  void updateMouse();
   void watch(int fd);
   void closePad(int fd);
   void onInotify();
@@ -185,7 +253,8 @@ class Daemon {
   std::map<int, Pad> pads_;
   std::map<int, std::unique_ptr<evdev::Keyboard>> keyboards_;
   VirtualKeyboard keys_;
-  KeyActions actions_{keys_};
+  VirtualMouse mouse_;
+  KeyActions actions_{keys_, mouse_};
   GestureActions gestures_;
   double lastTypingMs_ = -1e18;
   bool sawUnreadable_ = false;
@@ -224,6 +293,21 @@ void Daemon::reloadSettings(bool first) {
   settings_ = s;
   for (auto& [fd, pad] : pads_) pad.engine.setSettings(settings_);
   updateKeyboards();
+  updateMouse();
+}
+
+// The virtual mouse only exists while an edge scrolls, so desktops don't list
+// a mouse nobody uses.
+void Daemon::updateMouse() {
+  if (live_ || epoll_ < 0) return;
+  bool scrolls = false;
+  for (Edge e : kAllEdges) scrolls = scrolls || settings_.edge(e).action == Action::Scroll;
+  if (!scrolls) {
+    mouse_.close();
+    return;
+  }
+  std::string error;
+  if (!mouse_.isOpen() && !mouse_.open(error)) say("%s", error.c_str());
 }
 
 bool Daemon::isOpen(const std::string& path) const {
@@ -329,15 +413,19 @@ void Daemon::onFrame(Pad& pad, const std::vector<Contact>& contacts, bool button
     ++pad.frames;
     if (contacts.size() != pad.lastCount || pad.frames % 10 == 0) {
       std::printf("%2zu contact(s)%s", contacts.size(), button ? " [click]" : "");
-      for (const Contact& c : contacts)
-        std::printf("  #%u (%.1f, %.1f)%s", c.id, c.x, c.y, pad.engine.isPalm(c) ? " palm" : "");
+      for (const Contact& c : contacts) {
+        std::printf("  #%u (%.1f, %.1f)", c.id, c.x, c.y);
+        if (c.sizeMm > 0) std::printf(" %.0fmm", c.sizeMm);
+        if (pad.engine.isPalm(c)) std::printf(" palm");
+        if (pad.engine.isResting(c)) std::printf(" resting");
+      }
       std::printf("\n");
       pad.lastCount = contacts.size();
     }
     static const char* kTypes[] = {"BEGIN", "move", "END", "CANCEL"};
     for (const GestureEvent& e : r.events)
-      std::printf("    %-6s %-11s %+.1f mm\n", kTypes[static_cast<int>(e.type)], edgeName(e.edge),
-                  e.travelMm);
+      std::printf("    %-6s %-11s %+.2f mm  %.0f mm/s\n", kTypes[static_cast<int>(e.type)],
+                  edgeName(e.edge), e.travelMm, e.speedMmS);
     std::fflush(stdout);
   }
   for (const GestureEvent& e : r.events) onEvent(e, pad);
@@ -346,7 +434,7 @@ void Daemon::onFrame(Pad& pad, const std::vector<Contact>& contacts, bool button
 void Daemon::onEvent(const GestureEvent& event, const Pad& pad) {
   ActionCommand c;
   if (!gestures_.onEvent(event, settings_, pad.device->size(), c)) return;
-  if (!live_) actions_.run(c, settings_);
+  if (!live_) actions_.run(c, settings_.edge(c.edge));
 }
 
 int Daemon::run(double seconds) {
@@ -391,11 +479,12 @@ int Daemon::run(double seconds) {
   const double deadline = seconds > 0 ? nowMs() + seconds * 1000 : 0;
   bool quit = false;
   while (!quit) {
-    int timeout = -1;
+    int timeout = actions_.msUntilExpiry();
     if (deadline > 0) {
       const double left = deadline - nowMs();
       if (left <= 0) break;
-      timeout = static_cast<int>(left) + 1;
+      const int untilDeadline = static_cast<int>(left) + 1;
+      timeout = timeout < 0 ? untilDeadline : std::min(timeout, untilDeadline);
     }
     epoll_event events[16];
     const int n = epoll_wait(epoll_, events, 16, timeout);
@@ -404,6 +493,7 @@ int Daemon::run(double seconds) {
       say("epoll_wait: %s", std::strerror(errno));
       return 1;
     }
+    actions_.expire();
     for (int i = 0; i < n; ++i) {
       const int fd = events[i].data.fd;
       if (fd == signals_) {
@@ -435,9 +525,10 @@ int Daemon::run(double seconds) {
       }
     }
   }
-  // Finish whatever gesture is in progress before going.
+  // Finish whatever gesture is in progress before going, and let go of any key.
   for (auto& [fd, pad] : pads_)
     for (const GestureEvent& e : pad.engine.reset().events) onEvent(e, pad);
+  actions_.releaseAll();
   return 0;
 }
 
@@ -458,9 +549,11 @@ int list(const fs::path& config) {
     }
     ++pads;
     std::printf("  %s  %s\n", path.c_str(), pad->name().c_str());
-    std::printf("    size %.1f x %.1f mm (%s), %d fingers, palms %s\n", pad->size().width,
-                pad->size().height, pad->sizeMeasured() ? "reported by the driver" : "estimated",
-                pad->slots(), pad->reportsPalms() ? "reported" : "not reported");
+    std::printf("    size %.1f x %.1f mm (%s), %d fingers, palms %s, contact sizes %s\n",
+                pad->size().width, pad->size().height,
+                pad->sizeMeasured() ? "reported by the driver" : "estimated", pad->slots(),
+                pad->reportsPalms() ? "reported" : "not reported",
+                pad->reportsSize() ? "reported" : "not reported");
   }
   if (pads == 0) std::printf("  none found\n");
 
@@ -483,12 +576,28 @@ int list(const fs::path& config) {
   return pads > 0 && uinput >= 0 ? 0 : 1;
 }
 
+// Turns gestures on or off in the settings file. A running copy notices the
+// file change and follows, so this works from a keyboard shortcut.
+int changeEnabled(const fs::path& config, int how) {
+  Settings s = Settings::defaults();
+  loadSettings(config, s);
+  s.enabled = how == 2 ? !s.enabled : how == 1;
+  if (!saveSettings(config, s)) {
+    say("couldn't write %s", config.c_str());
+    return 1;
+  }
+  std::printf("edge gestures %s\n", s.enabled ? "on" : "off");
+  return 0;
+}
+
 int usage(int code) {
   std::printf(
       "touchi %s: edge gestures for your touchpad\n\n"
       "  touchi                 run (the systemd user service starts it at sign-in)\n"
       "  touchi --list          show the touchpads and keyboards touchi can see\n"
       "  touchi --live [secs]   print contacts and gestures without sending anything\n"
+      "  touchi --enable | --disable | --toggle\n"
+      "                         turn edge gestures on or off (the running copy follows)\n"
       "  touchi --config FILE   use FILE instead of ~/.config/touchi/settings.ini\n"
       "  touchi --version\n",
       TOUCHI_VERSION);
@@ -502,6 +611,7 @@ int main(int argc, char** argv) {
   using namespace touchi;
   fs::path config = defaultConfigPath();
   bool live = false, listOnly = false;
+  int setEnabled = -1;  // 0 off, 1 on, 2 toggle
   double seconds = 0;
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -510,6 +620,8 @@ int main(int argc, char** argv) {
       if (i + 1 < argc && argv[i + 1][0] != '-') seconds = std::atof(argv[++i]);
     } else if (arg == "--list") {
       listOnly = true;
+    } else if (arg == "--enable" || arg == "--disable" || arg == "--toggle") {
+      setEnabled = arg == "--enable" ? 1 : arg == "--disable" ? 0 : 2;
     } else if (arg == "--config" && i + 1 < argc) {
       config = argv[++i];
     } else if (arg == "--version") {
@@ -523,6 +635,7 @@ int main(int argc, char** argv) {
     }
   }
   if (listOnly) return list(config);
+  if (setEnabled >= 0) return changeEnabled(config, setEnabled);
   Daemon daemon(config, live);
   return daemon.run(seconds);
 }

@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <functional>
 
+#include "core/scroll_coaster.hpp"
 #include "win/app_messages.hpp"
 #include "win/brightness.hpp"
 #include "win/keys.hpp"
@@ -21,6 +22,19 @@ constexpr ULONGLONG kPreparedForMs = 2000;
 // The app switcher lets go of Alt if no command comes for this long, in case
 // the end of a gesture was ever lost: a stuck Alt key would be miserable.
 constexpr auto kSwitcherTimeout = std::chrono::seconds(4);
+// A gliding scroll moves this often: about a frame on a 120 Hz screen.
+constexpr auto kGlideTick = std::chrono::milliseconds(8);
+
+double nowMs() {
+  static const double msPerTick = [] {
+    LARGE_INTEGER f;
+    QueryPerformanceFrequency(&f);
+    return 1000.0 / static_cast<double>(f.QuadPart);
+  }();
+  LARGE_INTEGER t;
+  QueryPerformanceCounter(&t);
+  return static_cast<double>(t.QuadPart) * msPerTick;
+}
 
 KeyCombo key(UINT vk, bool ctrl = false, bool shift = false, bool win = false) {
   KeyCombo k;
@@ -176,27 +190,47 @@ class Switcher {
   bool holding_ = false;
 };
 
-// Sliding finger to wheel: keeps the fractions so slow scrolls add up.
+// Sliding finger to wheel: keeps the fractions so slow scrolls add up, and
+// lets a quick flick glide on after the finger lifts.
 class Scroller {
  public:
   void scroll(const ActionCommand& c) {
     if (c.gesture != gesture_) {
       gesture_ = c.gesture;
       remainder_ = 0;
+      horizontal_ = !runsVertically(c.edge);
+      coaster_.stop();
     }
+    coaster_.add(c.change, nowMs());
+    send(c.change);
+  }
+
+  void finish(const ActionCommand& c) {
+    if (c.gesture != gesture_) return;
+    if (c.cancelled) coaster_.stop();  // a palm: certainly no glide
+    else coaster_.release(nowMs());
+  }
+
+  bool gliding() const { return coaster_.gliding(); }
+  void glide() { send(coaster_.tick(nowMs())); }
+  void stop() { coaster_.stop(); }
+
+ private:
+  void send(double notches) {
     // Content follows the finger, as with two-finger scrolling on a
     // precision touchpad: sliding up moves the page up, which is the
     // wheel turning down. Reverse direction flips it.
-    remainder_ -= c.change * WHEEL_DELTA;
+    remainder_ -= notches * WHEEL_DELTA;
     const int delta = static_cast<int>(remainder_);  // toward zero: the rest waits
     if (delta == 0) return;
     remainder_ -= delta;
-    sendWheel(delta, !runsVertically(c.edge));
+    sendWheel(delta, horizontal_);
   }
 
- private:
   uint64_t gesture_ = 0;
   double remainder_ = 0;
+  bool horizontal_ = false;
+  ScrollCoaster coaster_;
 };
 
 void performStep(const ActionCommand& c, const std::string& keyForward,
@@ -268,6 +302,12 @@ void ActionWorker::perform(const ActionCommand& command, const EdgeSettings& edg
   push(std::move(job));
 }
 
+void ActionWorker::touched() {
+  Job job;
+  job.kind = Job::Kind::Touch;
+  push(std::move(job));
+}
+
 void ActionWorker::prepare(Action action, POINT cursor) {
   Job job;
   job.kind = Job::Kind::Prepare;
@@ -324,7 +364,13 @@ void ActionWorker::run() {
       {
         std::unique_lock lock(mutex_);
         const auto ready = [this] { return !queue_.empty(); };
-        if (switcher.holding()) {
+        if (scroller.gliding()) {
+          if (!cv_.wait_for(lock, kGlideTick, ready)) {
+            lock.unlock();
+            scroller.glide();
+            continue;
+          }
+        } else if (switcher.holding()) {
           if (!cv_.wait_for(lock, kSwitcherTimeout, ready)) {
             lock.unlock();
             switcher.release(false);
@@ -337,6 +383,10 @@ void ActionWorker::run() {
         queue_.pop_front();
       }
       if (job.kind == Job::Kind::Quit) break;
+      if (job.kind == Job::Kind::Touch) {
+        scroller.stop();  // a finger on the pad catches a gliding page
+        continue;
+      }
       if (job.kind == Job::Kind::Prepare) {
         levels.prepare(job.command.action, job.cursor);
         continue;
@@ -363,6 +413,7 @@ void ActionWorker::run() {
         }
         case ActionCommand::Kind::Finish:
           if (c.action == Action::Apps) switcher.release(c.cancelled);
+          if (c.action == Action::Scroll) scroller.finish(c);
           break;
       }
     }

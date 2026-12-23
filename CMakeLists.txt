@@ -20,8 +20,13 @@ add_library(touchi_core STATIC
   src/core/settings.cpp
   src/core/gesture.cpp
   src/core/gesture_actions.cpp
-  src/core/mt_parser.cpp)
+  src/core/mt_parser.cpp
+  src/core/scroll_coaster.cpp)
 target_include_directories(touchi_core PUBLIC src)
+
+# Shown in Windows' Settings > Apps and in the Linux packages; both optional.
+set(TOUCHI_PUBLISHER "" CACHE STRING "Publisher, e.g. the GitHub account")
+set(TOUCHI_URL "" CACHE STRING "Project web page, e.g. the GitHub repository")
 
 enable_testing()
 add_executable(gesture_tests tests/gesture_tests.cpp)
@@ -79,8 +84,6 @@ if(WIN32)
   #   cmake --build build --target dist       both of the below
   #   cmake --build build --target portable   touchi-<version>-portable.zip
   #   cmake --build build --target installer  touchi-setup-<version>.exe (needs Inno Setup 6.7+)
-  set(TOUCHI_PUBLISHER "" CACHE STRING "Publisher shown in Settings > Apps (optional)")
-  set(TOUCHI_URL "" CACHE STRING "Project web page, e.g. the GitHub repository (optional)")
   set(DIST_DIR ${CMAKE_BINARY_DIR}/dist)
 
   # Portable: the .exe with an empty settings.ini beside it, which keeps the
@@ -132,6 +135,12 @@ elseif(UNIX AND NOT APPLE)
   target_link_libraries(touchi PRIVATE touchi_core)
   target_compile_definitions(touchi PRIVATE TOUCHI_VERSION="${PROJECT_VERSION}")
   target_link_options(touchi PRIVATE $<$<CONFIG:Release>:-Wl,--gc-sections>)
+  # Release packages carry their own C++ runtime, so one build runs on older
+  # distributions too; only the C library comes from the system.
+  option(TOUCHI_STATIC_RUNTIME "Link libstdc++ and libgcc statically" OFF)
+  if(TOUCHI_STATIC_RUNTIME)
+    target_link_options(touchi PRIVATE -static-libstdc++ -static-libgcc)
+  endif()
 
   # Plays touches on a virtual touchpad, for the end-to-end test (tests/linux/e2e.sh).
   add_executable(fake_input tests/linux/fake_input.cpp)
@@ -144,4 +153,36 @@ elseif(UNIX AND NOT APPLE)
   set(TOUCHI_BIN "${CMAKE_INSTALL_FULL_BINDIR}/touchi")
   configure_file(packaging/linux/touchi.service.in ${CMAKE_BINARY_DIR}/touchi.service @ONLY)
   install(FILES ${CMAKE_BINARY_DIR}/touchi.service DESTINATION lib/systemd/user)
+  install(FILES README.md LICENSE DESTINATION ${CMAKE_INSTALL_DOCDIR})
+
+  # ---- Packages: cpack -G "DEB;RPM;TGZ" in the build folder. Configure with
+  #   -DCMAKE_INSTALL_PREFIX=/usr -DTOUCHI_UDEV_RULES_DIR=/usr/lib/udev/rules.d
+  # as the release workflow does, so the files land where packages put them.
+  set(CPACK_PACKAGE_NAME touchi)
+  set(CPACK_PACKAGE_VENDOR "${TOUCHI_PUBLISHER}")
+  set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "Edge gestures for any touchpad")
+  set(CPACK_PACKAGE_DESCRIPTION
+      "Slide along an edge of the touchpad to change the volume or brightness, seek, scroll, "
+      "switch tabs, apps or desktops, or press your own keys. Runs as a systemd user service.")
+  set(CPACK_PACKAGE_HOMEPAGE_URL "${TOUCHI_URL}")
+  set(CPACK_PACKAGE_CONTACT "${TOUCHI_PUBLISHER}")
+  set(CPACK_RESOURCE_FILE_LICENSE ${CMAKE_SOURCE_DIR}/LICENSE)
+  set(CPACK_PACKAGING_INSTALL_PREFIX ${CMAKE_INSTALL_PREFIX})
+  set(CPACK_STRIP_FILES ON)
+  set(CPACK_PACKAGE_FILE_NAME touchi-${PROJECT_VERSION}-linux-x86_64)
+  if(NOT CPACK_PACKAGE_CONTACT)
+    set(CPACK_PACKAGE_CONTACT "touchi")
+  endif()
+  set(CPACK_DEBIAN_FILE_NAME DEB-DEFAULT)
+  set(CPACK_DEBIAN_PACKAGE_SECTION utils)
+  set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)
+  set(CPACK_DEBIAN_PACKAGE_CONTROL_EXTRA ${CMAKE_SOURCE_DIR}/packaging/linux/postinst)
+  set(CPACK_RPM_FILE_NAME RPM-DEFAULT)
+  set(CPACK_RPM_PACKAGE_LICENSE MIT)
+  set(CPACK_RPM_PACKAGE_GROUP "Applications/System")
+  set(CPACK_RPM_POST_INSTALL_SCRIPT_FILE ${CMAKE_SOURCE_DIR}/packaging/linux/postinst)
+  # Folders every system already has stay out of the package's file list.
+  set(CPACK_RPM_EXCLUDE_FROM_AUTO_FILELIST_ADDITION
+      /usr/lib/udev /usr/lib/udev/rules.d /usr/lib/systemd /usr/lib/systemd/user)
+  include(CPack)
 endif()

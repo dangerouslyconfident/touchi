@@ -1,0 +1,9 @@
+#!/bin/sh
+# After installing the package: load the udev rule that lets the person at the
+# screen read touchpads and send keys (see 70-touchi.rules). Then each person
+# who wants touchi turns it on with:  systemctl --user enable --now touchi
+if command -v udevadm >/dev/null 2>&1; then
+  udevadm control --reload-rules || true
+  udevadm trigger --subsystem-match=input --subsystem-match=misc || true
+fi
+exit 0

@@ -21,6 +21,9 @@ double nowMs() {
   return static_cast<double>(t.QuadPart) * msPerTick;
 }
 
+// A glide lasts at most this long (see ScrollCoaster).
+constexpr double kGlideCatchMs = 3000;
+
 }  // namespace
 
 InputService::InputService(HWND ui, ActionWorker& worker) : ui_(ui), worker_(worker) {}
@@ -194,8 +197,13 @@ void InputService::onFrame(const TouchpadInfo& info, const TouchFrame& frame) {
     pad.edges = &settings_.edges;
     pad.engine.noteTyping(lastTypingMs_);
   }
-  if (pad.engine.state() == GestureEngine::State::Idle && !frame.contacts.empty()) pickEdges(pad);
-  const EngineResult result = pad.engine.update(frame.contacts, frame.button, info.size, nowMs());
+  const double now = nowMs();
+  const bool down = !frame.contacts.empty();
+  // A new touch catches a scroll that is still gliding, as on a phone.
+  if (down && !pad.down && now - lastScrollMs_ < kGlideCatchMs) worker_.touched();
+  pad.down = down;
+  if (pad.engine.state() == GestureEngine::State::Idle && down) pickEdges(pad);
+  const EngineResult result = pad.engine.update(frame.contacts, frame.button, info.size, now);
   if (result.candidateStarted) prepare(pad);
   apply(result, info, pad);
   if (live_) postLive(info, frame, pad.engine);
@@ -214,6 +222,7 @@ void InputService::onEvent(const GestureEvent& event, const TouchpadInfo& info, 
   const EdgeSet& edges = pad.edges ? *pad.edges : settings_.edges;
   ActionCommand c;
   if (!actions_.onEvent(event, edges, info.size, c)) return;
+  if (c.kind == ActionCommand::Kind::Finish && c.action == Action::Scroll) lastScrollMs_ = nowMs();
   POINT cursor{};
   if (c.kind == ActionCommand::Kind::BeginLevel) GetCursorPos(&cursor);  // picks the display
   worker_.perform(c, edges[static_cast<int>(c.edge)], cursor);

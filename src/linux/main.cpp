@@ -37,6 +37,7 @@
 
 #include "core/gesture.hpp"
 #include "core/gesture_actions.hpp"
+#include "core/scroll_coaster.hpp"
 #include "core/settings.hpp"
 #include "linux/evdev_device.hpp"
 #include "linux/virtual_keyboard.hpp"
@@ -105,6 +106,11 @@ class KeyActions {
   int msUntilExpiry() const;
   void expire();
   void releaseAll();
+  // A quick scroll keeps gliding after the finger lifts: call glide() every
+  // few milliseconds while gliding(), and stopGlide() when a finger lands.
+  bool gliding() const { return coaster_.gliding(); }
+  void glide() { mouse_.scroll(-coaster_.tick(nowMs()), scrollHorizontal_); }
+  void stopGlide() { coaster_.stop(); }
 
  private:
   void levelPresses(int presses);
@@ -116,9 +122,13 @@ class KeyActions {
   int sent_ = 0;  // volume/brightness presses so far in this gesture, negative = down
   bool altHeld_ = false;
   double lastAltMs_ = 0;
+  uint64_t scrollGesture_ = 0;
+  bool scrollHorizontal_ = false;
+  ScrollCoaster coaster_;
 };
 
 constexpr double kSwitcherTimeoutMs = 4000;
+constexpr int kGlideTickMs = 8;  // how often a gliding scroll moves
 
 void KeyActions::levelPresses(int presses) {
   if (presses == 0) return;
@@ -167,9 +177,19 @@ void KeyActions::run(const ActionCommand& c, const EdgeSettings& edge) {
     case ActionCommand::Kind::Scroll:
       // The page follows the finger, as with two-finger scrolling: sliding
       // up moves it up, which is the wheel turning down.
-      mouse_.scroll(-c.change, !runsVertically(c.edge));
+      if (c.gesture != scrollGesture_) {
+        scrollGesture_ = c.gesture;
+        scrollHorizontal_ = !runsVertically(c.edge);
+        coaster_.stop();
+      }
+      coaster_.add(c.change, nowMs());
+      mouse_.scroll(-c.change, scrollHorizontal_);
       break;
     case ActionCommand::Kind::Finish:
+      if (c.action == Action::Scroll && c.gesture == scrollGesture_) {
+        if (c.cancelled) coaster_.stop();
+        else coaster_.release(nowMs());
+      }
       if (c.action == Action::Apps && altHeld_) {
         if (c.cancelled) keys_.press(KEY_ESC);
         releaseAll();
@@ -222,6 +242,7 @@ void KeyActions::run(const ActionCommand& c, const EdgeSettings& edge) {
 struct Pad {
   std::unique_ptr<evdev::Touchpad> device;
   GestureEngine engine;
+  bool down = false;      // something was touching in the last frame
   size_t lastCount = 0;  // --live: contacts in the last printed frame
   int frames = 0;
 };
@@ -408,6 +429,9 @@ void Daemon::onInotify() {
 }
 
 void Daemon::onFrame(Pad& pad, const std::vector<Contact>& contacts, bool button) {
+  // A new touch catches a scroll that is still gliding, as on a phone.
+  if (!contacts.empty() && !pad.down) actions_.stopGlide();
+  pad.down = !contacts.empty();
   const EngineResult r = pad.engine.update(contacts, button, pad.device->size(), nowMs());
   if (live_) {
     ++pad.frames;
@@ -479,7 +503,7 @@ int Daemon::run(double seconds) {
   const double deadline = seconds > 0 ? nowMs() + seconds * 1000 : 0;
   bool quit = false;
   while (!quit) {
-    int timeout = actions_.msUntilExpiry();
+    int timeout = actions_.gliding() ? kGlideTickMs : actions_.msUntilExpiry();
     if (deadline > 0) {
       const double left = deadline - nowMs();
       if (left <= 0) break;
@@ -494,6 +518,7 @@ int Daemon::run(double seconds) {
       return 1;
     }
     actions_.expire();
+    if (actions_.gliding()) actions_.glide();
     for (int i = 0; i < n; ++i) {
       const int fd = events[i].data.fd;
       if (fd == signals_) {

@@ -37,6 +37,7 @@ class InputService {
   struct Pad {
     GestureEngine engine;
     const EdgeSet* edges = nullptr;  // in settings_: the main edges or an app profile's
+    bool down = false;               // something was touching in the last frame
   };
 
   static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -72,6 +73,7 @@ class InputService {
   ForegroundApp foreground_;
   bool watchingKeyboard_ = false;
   double lastTypingMs_ = -1e18;
+  double lastScrollMs_ = -1e18;  // when a scroll last ended: it may still be gliding
   ULONGLONG lastLivePost_ = 0;
   bool lastLiveEmpty_ = true;
   GestureEngine::State lastLiveState_ = GestureEngine::State::Idle;

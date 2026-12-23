@@ -85,8 +85,8 @@ expect "...and only the palm's"          "$down" -le 7
 expect "every press is released"         "$(count '^key 115 0$' "$work/keys.log")" -eq "$up"
 expect "no virtual mouse unless an edge scrolls" "$(count 'virtual mouse' "$work/run.log")" -eq 0
 
-echo "--- scroll: a 40 mm swipe up at 5 mm a notch"
-run_case scroll $'[right]\naction = scroll\nstep_mm = 5' "5 mouse" swipe
+echo "--- scroll: a slow 40 mm swipe up at 5 mm a notch"
+run_case scroll $'[right]\naction = scroll\nstep_mm = 5' "6 mouse" slowswipe
 wheel=$(sum_rel 8 "$work/scroll.keys")     # REL_WHEEL
 hires=$(sum_rel 11 "$work/scroll.keys")    # REL_WHEEL_HI_RES
 # 40 mm is 8 notches; rounding in the finger's path can leave the last one a hair short.
@@ -95,6 +95,13 @@ expect "...and no more"                  "$wheel" -ge -8
 expect "smoothly, in high-resolution steps" "$hires" -le -950
 expect "...adding up to 8 notches"        "$hires" -ge -960
 expect "in more than whole notches"      "$(count '^rel 11 ' "$work/scroll.keys")" -gt 8
+
+echo "--- scroll: the same swipe, quickly, glides on after the lift"
+run_case flick $'[right]\naction = scroll\nstep_mm = 5' "6 mouse" swipe
+flick=$(sum_rel 11 "$work/flick.keys")
+expect "goes further than the finger did" "$flick" -lt -1000
+expect "...but not forever"              "$flick" -gt -3000
+expect "the legacy wheel keeps up"        "$(sum_rel 8 "$work/flick.keys")" -le -9
 
 echo "--- apps: Alt held through the swipe, Tab for every 12 mm"
 run_case apps $'[right]\naction = apps\nstep_mm = 12' "5" swipe

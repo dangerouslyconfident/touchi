@@ -21,7 +21,7 @@ jobs:
       CC: ${{ matrix.compiler == 'gcc' && 'gcc' || 'clang' }}
       CXX: ${{ matrix.compiler == 'gcc' && 'g++' || 'clang++' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Build
         run: |
@@ -46,11 +46,45 @@ jobs:
           find stage -type f | sort
           cat stage/usr/local/lib/systemd/user/touchi.service
 
+  # The packages the release ships, built the same way on the same system:
+  # the oldest Ubuntu still supported, so the binary runs on most distributions.
+  linux-packages:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build and package
+        run: |
+          sudo apt-get install -y rpm > /dev/null
+          cmake -S . -B pkg -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr \
+            -DTOUCHI_UDEV_RULES_DIR=/usr/lib/udev/rules.d -DTOUCHI_STATIC_RUNTIME=ON
+          cmake --build pkg -j "$(nproc)"
+          ctest --test-dir pkg --output-on-failure
+          sudo tests/linux/e2e.sh pkg
+          (cd pkg && cpack -G "DEB;RPM;TGZ")
+
+      - name: Check the packages
+        run: |
+          dpkg-deb --info pkg/touchi_*.deb
+          dpkg-deb --contents pkg/touchi_*.deb
+          rpm -qlp pkg/touchi-*.rpm
+          tar -tzf pkg/touchi-*-linux-x86_64.tar.gz
+          ldd pkg/touchi
+          if ldd pkg/touchi | grep -q libstdc++; then exit 1; fi  # carried inside
+          grep -q 'ExecStart=/usr/bin/touchi' pkg/touchi.service
+          sudo apt-get install -y ./pkg/touchi_*.deb
+          touchi --version
+          test -f /usr/lib/udev/rules.d/70-touchi.rules
+          test -f /usr/lib/systemd/user/touchi.service
+          sudo apt-get remove -y touchi
+          test ! -e /usr/bin/touchi
+
   windows:
     runs-on: windows-latest
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Set up MinGW-w64 (MSYS2 UCRT64)
         uses: msys2/setup-msys2@v2

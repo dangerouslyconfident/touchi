@@ -38,13 +38,15 @@ class ActionWorker {
   // or brightness control now, while the gesture is still being recognised,
   // so the swipe responds from its first millimetre.
   void prepare(Action action, POINT cursor);
+  // A finger landed somewhere on the pad: stops a scroll that is still gliding.
+  void touched();
 
   // UI thread, on WM_TOUCHI_OSD: the newest report, if there's one not yet taken.
   bool takeOsd(OsdInfo& out);
 
  private:
   struct Job {
-    enum class Kind { Command, Prepare, Quit };
+    enum class Kind { Command, Prepare, Touch, Quit };
     Kind kind = Kind::Quit;
     ActionCommand command;
     POINT cursor{};

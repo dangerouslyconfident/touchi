@@ -10,6 +10,7 @@
 #include "core/gesture.hpp"
 #include "core/gesture_actions.hpp"
 #include "core/mt_parser.hpp"
+#include "core/scroll_coaster.hpp"
 #include "core/settings.hpp"
 
 using namespace touchi;
@@ -747,6 +748,52 @@ void testMtParserContactSize() {
   CHECK(unknown.contacts()[0].sizeMm == 0);
 }
 
+void testScrollGlides() {
+  ScrollCoaster flick;
+  double now = 0;
+  for (int i = 0; i < 15; ++i) flick.add(0.5, now += 8);  // 62.5 notches a second
+  CHECK(std::fabs(flick.velocity() - 62.5) < 6);
+  CHECK(flick.release(now += 4));
+  double total = 0, last = 1e9;
+  bool shrinking = true;
+  int ticks = 0;
+  while (flick.gliding() && ticks < 1000) {
+    const double d = flick.tick(now += 8);
+    shrinking &= d <= last + 1e-12 && d >= 0;
+    last = d;
+    total += d;
+    ++ticks;
+  }
+  CHECK(shrinking);  // slows down, never back up
+  CHECK(total > 14 && total < 22);  // about speed x decay time: 62.5/s x 0.33 s
+  CHECK(ticks * 8 < 2500);          // and stops by itself
+
+  ScrollCoaster back;  // the other way
+  now = 0;
+  for (int i = 0; i < 15; ++i) back.add(-0.5, now += 8);
+  CHECK(back.release(now += 8));
+  CHECK(back.tick(now += 8) < 0);
+
+  ScrollCoaster slow;  // a careful slide doesn't glide
+  now = 0;
+  for (int i = 0; i < 40; ++i) slow.add(0.02, now += 8);
+  CHECK(!slow.release(now += 8));
+  CHECK(slow.tick(now += 8) == 0);
+
+  ScrollCoaster paused;  // the finger stopped before it lifted
+  now = 0;
+  for (int i = 0; i < 15; ++i) paused.add(0.5, now += 8);
+  CHECK(!paused.release(now += 150));
+
+  ScrollCoaster touched;  // a new touch stops the glide
+  now = 0;
+  for (int i = 0; i < 15; ++i) touched.add(0.5, now += 8);
+  CHECK(touched.release(now += 8));
+  touched.tick(now += 8);
+  touched.stop();
+  CHECK(!touched.gliding() && touched.tick(now += 8) == 0);
+}
+
 void testPopupSettingsParsing() {
   Settings s = parseSettings(
       "[general]\n"
@@ -819,6 +866,7 @@ int main() {
       {"new actions", testNewActions},
       {"multitouch parser: contact size", testMtParserContactSize},
       {"random touches stay consistent", testRandomTouchesStayConsistent},
+      {"scroll glides", testScrollGlides},
   };
   for (const auto& [name, fn] : tests) {
     int before = failures;

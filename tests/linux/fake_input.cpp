@@ -2,7 +2,8 @@
 // They're created through uinput, so touchi reads them exactly like real ones.
 //
 //   fake_input play          every scenario below, with pauses between them
-//   fake_input swipe         one swipe up the right edge
+//   fake_input swipe         one swipe up the right edge (40 mm in 0.4 s)
+//   fake_input slowswipe     the same swipe, taking 2 s
 //   fake_input latepalm      a swipe whose finger turns out to be a palm
 //   fake_input listen SECS [mouse]
 //                            print the keys touchi's virtual keyboard presses and,
@@ -171,6 +172,13 @@ void swipe(Touchpad& pad) {
   pad.lift();
 }
 
+// The same 40 mm, slowly: 2 seconds.
+void slowSwipe(Touchpad& pad) {
+  pad.land(kRightEdgeX, 640);
+  pad.slide(kRightEdgeX, 640, 160, 2000);
+  pad.lift();
+}
+
 // Slides 20 mm as a finger, then the touchpad decides it's a palm.
 void latePalm(Touchpad& pad) {
   pad.land(kRightEdgeX, 640);
@@ -273,9 +281,10 @@ int main(int argc, char** argv) {
   const std::string command = argc > 1 ? argv[1] : "";
   if (command == "play") return play();
   if (command == "swipe") return one(swipe);
+  if (command == "slowswipe") return one(slowSwipe);
   if (command == "latepalm") return one(latePalm);
   if (command == "listen" && argc > 2)
     return listen(std::atoi(argv[2]), argc > 3 && std::strcmp(argv[3], "mouse") == 0);
-  std::fprintf(stderr, "usage: fake_input play | swipe | latepalm | listen SECONDS [mouse]\n");
+  std::fprintf(stderr, "usage: fake_input play | swipe | slowswipe | latepalm | listen SECONDS [mouse]\n");
   return 2;
 }

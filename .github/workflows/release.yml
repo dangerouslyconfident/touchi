@@ -38,7 +38,7 @@ jobs:
           PUBLISHER: ${{ github.repository_owner }}
           PROJECT_URL: ${{ github.server_url }}/${{ github.repository }}
         run: |
-          sudo apt-get install -y rpm > /dev/null
+          sudo apt-get update -qq && sudo apt-get install -y -qq rpm
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr \
             -DTOUCHI_UDEV_RULES_DIR=/usr/lib/udev/rules.d -DTOUCHI_STATIC_RUNTIME=ON \
             -DTOUCHI_PUBLISHER="$PUBLISHER" -DTOUCHI_URL="$PROJECT_URL"

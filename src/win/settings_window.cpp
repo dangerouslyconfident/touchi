@@ -1463,7 +1463,7 @@ void SettingsWindow::addProfile(const std::wstring& exePath) {
 // Lists the app profiles, offers the apps that are open to add one, and
 // removes the one shown.
 void SettingsWindow::showProfileMenu() {
-  enum : UINT { kAll = 1, kBrowse, kRemove, kFirstProfile = 100, kFirstRunning = 1000 };
+  enum : UINT { kAll = 1, kBrowse, kRemove, kAllOff, kFirstProfile = 100, kFirstRunning = 1000 };
   constexpr size_t kMostRunning = 40;
   const Settings& s = state_.settings;
   HMENU menu = CreatePopupMenu();
@@ -1487,8 +1487,13 @@ void SettingsWindow::showProfileMenu() {
   AppendMenuW(menu, MF_POPUP | (full ? MF_GRAYED : 0), reinterpret_cast<UINT_PTR>(add),
               L"Use different actions in an app");
   if (state_.profile >= 0) {
-    const std::wstring remove =
-        L"Remove the settings for " + widen(s.apps[state_.profile].name);
+    const std::wstring name = widen(s.apps[state_.profile].name);
+    // For games and the like: one click and touchi keeps out of the way there.
+    bool anyOn = false;
+    for (const EdgeSettings& e : s.apps[state_.profile].edges) anyOn = anyOn || e.action != Action::None;
+    const std::wstring off = L"Turn every edge off in " + name;
+    AppendMenuW(menu, MF_STRING | (anyOn ? 0 : MF_GRAYED), kAllOff, off.c_str());
+    const std::wstring remove = L"Remove the settings for " + name;
     AppendMenuW(menu, MF_STRING, kRemove, remove.c_str());
   }
 
@@ -1517,6 +1522,11 @@ void SettingsWindow::showProfileMenu() {
     ofn.lpstrTitle = L"Choose a program";
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY;
     if (GetOpenFileNameW(&ofn)) addProfile(file);
+  } else if (command == kAllOff && state_.profile >= 0) {
+    for (EdgeSettings& e : state_.settings.apps[state_.profile].edges) e.action = Action::None;
+    refresh();
+    layout();
+    commit();
   } else if (command == kRemove && state_.profile >= 0) {
     state_.settings.apps.erase(state_.settings.apps.begin() + state_.profile);
     setProfile(-1);

@@ -51,18 +51,34 @@ jobs:
   linux-packages:
     runs-on: ubuntu-22.04
     timeout-minutes: 15
+    defaults:
+      run:
+        # Each command's output goes to a log; if it fails, its end shows up on
+        # the run's page as well (job logs need signing in to read).
+        shell: bash
     steps:
       - uses: actions/checkout@v7
 
-      - name: Build and package
+      - name: Packaging tools
         run: |
-          sudo apt-get install -y rpm > /dev/null
-          cmake -S . -B pkg -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr \
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq rpm
+
+      - name: Build
+        run: |
+          logged() { "$@" > step.log 2>&1 || { cat step.log; echo "::error title=$1::$(tail -n 25 step.log | sed -e ':a' -e 'N' -e '$!ba' -e 's/\n/%0A/g')"; exit 1; }; cat step.log; }
+          logged cmake -S . -B pkg -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr \
             -DTOUCHI_UDEV_RULES_DIR=/usr/lib/udev/rules.d -DTOUCHI_STATIC_RUNTIME=ON
-          cmake --build pkg -j "$(nproc)"
-          ctest --test-dir pkg --output-on-failure
-          sudo tests/linux/e2e.sh pkg
-          (cd pkg && cpack -G "DEB;RPM;TGZ")
+          logged cmake --build pkg -j "$(nproc)"
+          logged ctest --test-dir pkg --output-on-failure
+
+      - name: End-to-end test
+        run: sudo --preserve-env=GITHUB_ACTIONS tests/linux/e2e.sh pkg
+
+      - name: Package
+        run: |
+          logged() { "$@" > step.log 2>&1 || { cat step.log; echo "::error title=$1::$(tail -n 25 step.log | sed -e ':a' -e 'N' -e '$!ba' -e 's/\n/%0A/g')"; exit 1; }; cat step.log; }
+          cd pkg && logged cpack -G "DEB;RPM;TGZ"
 
       - name: Check the packages
         run: |

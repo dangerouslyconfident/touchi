@@ -1060,8 +1060,10 @@ void SettingsWindow::build() {
       L"and slide along the edge to use that edge's action. While you slide, the pointer stays "
       L"where it is. If the finger heads into the middle of the touchpad instead, it's an ordinary "
       L"pointer move and nothing is lost. Clicks, taps and gestures with two or more fingers are "
-      L"left alone.\n\nEdge gestures need a Windows precision touchpad, which nearly every laptop "
-      L"from the last several years has.",
+      L"left alone.\n\nPalms, and a thumb resting on the touchpad, are ignored. Apps can have "
+      L"edges of their own: choose one with the button at the top of the Edges page.\n\nEdge "
+      L"gestures need a Windows precision touchpad, which nearly every laptop from the last "
+      L"several years has.",
       wrapped(13), secondary);
 }
 

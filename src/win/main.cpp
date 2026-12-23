@@ -25,7 +25,21 @@
 namespace touchi {
 namespace {
 
-constexpr wchar_t kMainClass[] = L"TouchiMain";
+// The main window's class: how other copies and the installer find this one.
+// TOUCHI_INSTANCE (for testing) gives a copy its own name, so a test build can
+// run beside an installed one without either noticing the other.
+const std::wstring& instanceSuffix() {
+  static const std::wstring suffix = [] {
+    wchar_t buf[64] = L"";
+    const DWORD n = GetEnvironmentVariableW(L"TOUCHI_INSTANCE", buf, 64);
+    return n > 0 && n < 64 ? L"." + std::wstring(buf, n) : std::wstring();
+  }();
+  return suffix;
+}
+const wchar_t* mainClass() {
+  static const std::wstring name = L"TouchiMain" + instanceSuffix();
+  return name.c_str();
+}
 constexpr UINT_PTR kSaveTimer = 1;
 constexpr UINT kSaveDelayMs = 400;  // sliders fire constantly: write the file once they settle
 constexpr UINT_PTR kTrimTimer = 2;
@@ -49,7 +63,7 @@ struct Options {
 // for it to go. True once none is running.
 bool quitRunningCopy() {
   for (int attempt = 0; attempt < 3; ++attempt) {
-    HWND other = FindWindowW(kMainClass, nullptr);
+    HWND other = FindWindowW(mainClass(), nullptr);
     if (!other) return true;
     DWORD pid = 0;
     GetWindowThreadProcessId(other, &pid);
@@ -62,7 +76,7 @@ bool quitRunningCopy() {
       Sleep(1000);
     }
   }
-  return FindWindowW(kMainClass, nullptr) == nullptr;
+  return FindWindowW(mainClass(), nullptr) == nullptr;
 }
 
 // Run by the uninstaller before it deletes the app: stops it and turns off
@@ -175,9 +189,9 @@ int App::run(HINSTANCE instance, const Options& options) {
   wc.cbSize = sizeof wc;
   wc.lpfnWndProc = wndProc;
   wc.hInstance = instance;
-  wc.lpszClassName = kMainClass;
+  wc.lpszClassName = mainClass();
   RegisterClassExW(&wc);
-  hwnd_ = CreateWindowExW(0, kMainClass, L"touchi", WS_OVERLAPPED, 0, 0, 0, 0, nullptr,
+  hwnd_ = CreateWindowExW(0, mainClass(), L"touchi", WS_OVERLAPPED, 0, 0, 0, 0, nullptr,
                           nullptr, instance, this);
   if (!hwnd_) return 1;
   taskbarCreated_ = RegisterWindowMessageW(L"TaskbarCreated");
@@ -278,6 +292,7 @@ LRESULT App::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
       changeSettings(s);
       window_->setSettings(settings_);
       saveNow();
+      if (!window_->isOpen()) trimMemoryLater();
       return 0;
     }
 
@@ -383,6 +398,7 @@ void App::reloadFromFile() {
   if (loaded == settings_) return;
   changeSettings(loaded, false);  // leave the file as they wrote it
   window_->setSettings(settings_);
+  if (!window_->isOpen()) trimMemoryLater();
 }
 
 void App::applyAppearance() {
@@ -521,7 +537,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
   // Gestures on or off from a script or shortcut: tell the running copy, or
   // change the file for the next start.
   if (options.setEnabled >= 0) {
-    if (HWND other = FindWindowW(touchi::kMainClass, nullptr)) {
+    if (HWND other = FindWindowW(touchi::mainClass(), nullptr)) {
       PostMessageW(other, touchi::WM_TOUCHI_SETENABLED, static_cast<WPARAM>(options.setEnabled), 0);
       return 0;
     }
@@ -538,10 +554,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
   }
 
   // One copy at a time. Launching it again opens the running copy's settings.
-  HANDLE mutex = CreateMutexW(nullptr, TRUE, L"Local\\touchi.instance");
+  const std::wstring mutexName = L"Local\\touchi.instance" + touchi::instanceSuffix();
+  HANDLE mutex = CreateMutexW(nullptr, TRUE, mutexName.c_str());
   if (GetLastError() == ERROR_ALREADY_EXISTS) {
     if (!options.background) {
-      if (HWND other = FindWindowW(touchi::kMainClass, nullptr)) {
+      if (HWND other = FindWindowW(touchi::mainClass(), nullptr)) {
         DWORD pid = 0;
         GetWindowThreadProcessId(other, &pid);
         AllowSetForegroundWindow(pid);

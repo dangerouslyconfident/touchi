@@ -32,6 +32,7 @@ constexpr ActionInfo kActions[kActionCount] = {
     {Action::Scroll, "scroll", "Scroll", 5},
     {Action::Desktops, "desktops", "Switch desktops", 25},
     {Action::Apps, "apps", "Switch apps", 12},
+    {Action::AppVolume, "app_volume", "Volume of the app in front", 6},
 };
 static_assert([] {
   for (int i = 0; i < kActionCount; ++i)
@@ -289,7 +290,7 @@ std::string serializeSettings(const Settings& s) {
          "# ignore_after_typing_seconds: swipes starting this soon after typing are\n"
          "#   ignored, so a palm resting on the touchpad doesn't trigger them (0 = off)\n"
          "# action: none, volume, brightness, seek, tracks, zoom, tabs, keys, scroll,\n"
-         "#   desktops, apps\n"
+         "#   desktops, apps, app_volume\n"
          "# zone_mm: how far in from the edge a swipe may start\n"
          "# full_swipe_percent: volume/brightness change for a swipe along the whole edge\n"
          "# step_mm: finger travel per step for the other actions (scroll: per wheel notch)\n"

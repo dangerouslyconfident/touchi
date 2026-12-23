@@ -68,7 +68,7 @@ jobs:
         run: |
           logged() { "$@" > step.log 2>&1 || { cat step.log; echo "::error title=$1::$(tail -n 25 step.log | sed -e ':a' -e 'N' -e '$!ba' -e 's/\n/%0A/g')"; exit 1; }; cat step.log; }
           logged cmake -S . -B pkg -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr \
-            -DTOUCHI_UDEV_RULES_DIR=/usr/lib/udev/rules.d -DTOUCHI_STATIC_RUNTIME=ON
+            -DTOUCHI_UDEV_RULES_DIR=lib/udev/rules.d -DTOUCHI_STATIC_RUNTIME=ON
           logged cmake --build pkg -j "$(nproc)"
           logged ctest --test-dir pkg --output-on-failure
 
@@ -86,6 +86,7 @@ jobs:
           dpkg-deb --contents pkg/touchi_*.deb
           rpm -qlp pkg/touchi-*.rpm
           tar -tzf pkg/touchi-*-linux-x86_64.tar.gz
+          tar -tzf pkg/touchi-*-linux-x86_64.tar.gz | grep -qx './usr/bin/touchi\|usr/bin/touchi'
           ldd pkg/touchi
           if ldd pkg/touchi | grep -q libstdc++; then exit 1; fi  # carried inside
           grep -q 'ExecStart=/usr/bin/touchi' pkg/touchi.service

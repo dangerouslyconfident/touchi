@@ -11,7 +11,9 @@
 #include "core/scroll_coaster.hpp"
 #include "win/app_messages.hpp"
 #include "win/brightness.hpp"
+#include "win/foreground.hpp"
 #include "win/keys.hpp"
+#include "win/theme.hpp"
 #include "win/volume.hpp"
 
 namespace touchi {
@@ -45,7 +47,11 @@ KeyCombo key(UINT vk, bool ctrl = false, bool shift = false, bool win = false) {
   return k;
 }
 
-// Volume and brightness, from the first touch to the end of the swipe.
+// The program in front, as exeKey() writes it: whose volume App volume changes.
+std::string foregroundExe() { return exeKey(narrow(windowProgramPath(GetForegroundWindow()))); }
+
+// Volume, an app's volume and brightness, from the first touch to the end of
+// the swipe.
 class Levels {
  public:
   explicit Levels(std::function<void(const OsdInfo&)> report) : report_(std::move(report)) {}
@@ -53,18 +59,20 @@ class Levels {
   void prepare(Action action, POINT cursor) {
     if (gesture_ != 0) return;  // one is running: leave it be
     close();
+    prepared_ = {};
     prepared_.action = action;
     prepared_.monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
     prepared_.at = GetTickCount64();
-    if (action == Action::Volume) prepared_.ok = volume_.open(prepared_.level, prepared_.muted);
-    if (action == Action::Brightness) prepared_.ok = brightness_.open(cursor, prepared_.level);
+    if (action == Action::AppVolume) prepared_.exe = foregroundExe();
+    prepared_.ok = open(action, cursor, prepared_.exe, prepared_.level, prepared_.muted);
   }
 
   void begin(const ActionCommand& c, POINT cursor) {
+    const std::string exe = c.action == Action::AppVolume ? foregroundExe() : std::string();
     const bool usePrepared =
         prepared_.ok && prepared_.action == c.action &&
-        GetTickCount64() - prepared_.at < kPreparedForMs &&
-        (c.action == Action::Volume ||
+        GetTickCount64() - prepared_.at < kPreparedForMs && prepared_.exe == exe &&
+        (c.action != Action::Brightness ||
          prepared_.monitor == MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST));
     gesture_ = c.gesture;
     action_ = c.action;
@@ -74,13 +82,13 @@ class Levels {
       ok_ = true;
       base_ = prepared_.level;
       muted_ = prepared_.muted;
-      // Reading the volume again costs next to nothing and catches a change
+      // Reading a volume again costs next to nothing and catches a change
       // made with the keyboard in the meantime. Brightness takes too long.
       if (action_ == Action::Volume) ok_ = volume_.read(base_, muted_);
+      if (action_ == Action::AppVolume) ok_ = appVolume_.read(base_, muted_);
     } else {
       close();
-      if (action_ == Action::Volume) ok_ = volume_.open(base_, muted_);
-      if (action_ == Action::Brightness) ok_ = brightness_.open(cursor, base_);
+      ok_ = open(action_, cursor, exe, base_, muted_);
     }
     prepared_ = {};
     wasMuted_ = muted_;
@@ -96,12 +104,12 @@ class Levels {
   void update(const ActionCommand& c) {
     if (c.gesture != gesture_ || !ok_) return;
     const double target = std::clamp(base_ + c.change, 0.0, 1.0);
-    if (action_ == Action::Volume) {
-      const bool unmute = muted_ && target > base_;
-      volume_.set(target, unmute);
-      if (unmute) muted_ = false;
-    } else {
+    if (action_ == Action::Brightness) {
       brightness_.set(target);
+    } else {
+      const bool unmute = muted_ && target > base_;
+      setVolume(target, unmute);
+      if (unmute) muted_ = false;
     }
     OsdInfo info;
     info.action = action_;
@@ -121,11 +129,14 @@ class Levels {
   void cancel(const ActionCommand& c) {
     if (c.gesture != gesture_) return;
     if (ok_) {
-      if (action_ == Action::Volume) {
-        volume_.set(base_, false);
-        if (wasMuted_ && !muted_) volume_.setMute(true);
-      } else {
+      if (action_ == Action::Brightness) {
         brightness_.set(base_);
+      } else {
+        setVolume(base_, false);
+        if (wasMuted_ && !muted_) {
+          if (action_ == Action::Volume) volume_.setMute(true);
+          else appVolume_.setMute(true);
+        }
       }
     }
     OsdInfo info;
@@ -138,17 +149,34 @@ class Levels {
   }
 
  private:
+  bool open(Action action, POINT cursor, const std::string& exe, double& level, bool& muted) {
+    switch (action) {
+      case Action::Volume: return volume_.open(level, muted);
+      case Action::AppVolume: return appVolume_.open(exe, level, muted);
+      case Action::Brightness: return brightness_.open(cursor, level);
+      default: return false;
+    }
+  }
+
+  void setVolume(double level, bool unmute) {
+    if (action_ == Action::AppVolume) appVolume_.set(level, unmute);
+    else volume_.set(level, unmute);
+  }
+
   void close() {
     volume_.close();
+    appVolume_.close();
     brightness_.close();
   }
 
   std::function<void(const OsdInfo&)> report_;
   VolumeControl volume_;
+  AppVolume appVolume_;
   BrightnessControl brightness_;
   struct {
     Action action = Action::None;
     HMONITOR monitor = nullptr;
+    std::string exe;  // App volume: whose
     ULONGLONG at = 0;
     bool ok = false;
     double level = 0;
@@ -264,6 +292,7 @@ void performStep(const ActionCommand& c, const std::string& keyForward,
     case Action::Brightness:
     case Action::Scroll:
     case Action::Apps:
+    case Action::AppVolume:
       break;
   }
 }

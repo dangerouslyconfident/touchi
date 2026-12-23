@@ -112,6 +112,13 @@ int info() {
       std::printf("  default output at %.0f%%%s\n", level * 100, muted ? ", muted" : "");
     else
       std::printf("  no default output device\n");
+    // What "App volume" would find for each open app (read only).
+    for (const RunningApp& app : runningApps()) {
+      AppVolume appVolume;
+      if (appVolume.open(exeKey(narrow(app.path)), level, muted))
+        std::printf("  %s: its own volume %.0f%%%s\n", narrow(app.name).c_str(), level * 100,
+                    muted ? ", muted" : "");
+    }
 
     std::printf("\nBrightness (display under the pointer)\n");
     BrightnessControl brightness;

@@ -16,6 +16,7 @@ Edge gestures for any laptop touchpad. Slide a finger along an edge of the touch
   - switch tabs
   - switch apps: like Alt+Tab, the switcher stays open while your finger is down and you switch by lifting it
   - switch virtual desktops
+  - the volume of just the app in front, as in Windows' volume mixer (system volume on Linux)
   - any key combination you record
 - **Different actions in different apps.** Give an app its own edges, for example tabs along the top in your browser and seeking in your video player. Or turn every edge off while a game is in front. (Windows.)
 - **Fine or fast, as you like.** Turn on *speed-sensitive* for an edge and slow slides make small, precise changes while quick ones cover the whole range, like pointer acceleration.

@@ -54,8 +54,10 @@ constexpr wchar_t kGlyphApps = 0xE74C;
 
 // The action tiles, in reading order: levels, media, moving around, then custom keys.
 constexpr Action kTileOrder[kActionCount] = {
-    Action::None,  Action::Volume, Action::Brightness, Action::Seek,     Action::Tracks, Action::Zoom,
-    Action::Scroll, Action::Tabs,  Action::Apps,       Action::Desktops, Action::Keys,
+    Action::None,       Action::Volume, Action::AppVolume,
+    Action::Brightness, Action::Seek,   Action::Tracks,
+    Action::Zoom,       Action::Scroll, Action::Tabs,
+    Action::Apps,       Action::Desktops, Action::Keys,
 };
 
 int tileFor(Action a) {
@@ -95,6 +97,7 @@ const wchar_t* shortLabel(Action a) {
     case Action::Scroll: return L"Scroll";
     case Action::Desktops: return L"Desktops";
     case Action::Apps: return L"Apps";
+    case Action::AppVolume: return L"App volume";
   }
   return L"";
 }
@@ -112,6 +115,7 @@ const wchar_t* tileLabel(Action a) {
     case Action::Scroll: return L"Scroll";
     case Action::Desktops: return L"Desktops";
     case Action::Apps: return L"Switch apps";
+    case Action::AppVolume: return L"App volume";
   }
   return L"";
 }
@@ -180,6 +184,12 @@ std::wstring hintFor(Edge edge, const EdgeSettings& s) {
       std::swprintf(buf, 320,
                     L"Like Alt+Tab: keep your finger down and slide %ls or %ls to move through "
                     L"your open apps, then lift it to switch.",
+                    fwd, back);
+      break;
+    case Action::AppVolume:
+      std::swprintf(buf, 320,
+                    L"Slide %ls to turn up the app in front, %ls to turn it down, as in the volume "
+                    L"mixer. Everything else stays as loud as it was.",
                     fwd, back);
       break;
     case Action::Keys:

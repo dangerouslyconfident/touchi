@@ -2,7 +2,11 @@
 
 #include <windows.h>
 
+#include <string>
+#include <vector>
+
 struct IAudioEndpointVolume;
+struct ISimpleAudioVolume;
 
 namespace touchi {
 
@@ -19,6 +23,23 @@ class VolumeControl {
 
  private:
   IAudioEndpointVolume* endpoint_ = nullptr;
+};
+
+// The volume of one program's sound, as in Windows' volume mixer: every audio
+// session of the program, matched by file name so a browser's separate audio
+// process counts too. The calling thread must have initialised COM.
+class AppVolume {
+ public:
+  ~AppVolume();
+  // `exe` as from exeKey(), e.g. "spotify.exe". False if it isn't making sound.
+  bool open(const std::string& exe, double& level, bool& muted);
+  bool read(double& level, bool& muted);
+  bool set(double level, bool unmute);
+  bool setMute(bool muted);
+  void close();
+
+ private:
+  std::vector<ISimpleAudioVolume*> sessions_;
 };
 
 }  // namespace touchi

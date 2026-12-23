@@ -24,13 +24,16 @@ enum class Action : int {
   Scroll,    // scrolls the window under the pointer, following the finger
   Desktops,  // next / previous virtual desktop
   Apps,      // the app switcher (Alt+Tab), held open while the finger is down
+  AppVolume, // the volume of the app in front only (Windows; the system volume on Linux)
 };
-inline constexpr int kActionCount = 11;
+inline constexpr int kActionCount = 12;
 
 // Continuous actions turn finger travel into a 0-100% level. Scroll follows
 // the finger smoothly. The rest fire one step (a key press, a scroll notch)
 // per EdgeSettings::stepMm of travel.
-constexpr bool isContinuous(Action a) { return a == Action::Volume || a == Action::Brightness; }
+constexpr bool isContinuous(Action a) {
+  return a == Action::Volume || a == Action::Brightness || a == Action::AppVolume;
+}
 constexpr bool isSmooth(Action a) { return a == Action::Scroll; }
 constexpr bool isStepped(Action a) {
   return a != Action::None && !isContinuous(a) && !isSmooth(a);

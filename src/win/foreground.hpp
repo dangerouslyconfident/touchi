@@ -21,7 +21,10 @@ class ForegroundApp {
   std::string exe_;
 };
 
-// The file name ("chrome.exe") and full path of the program a window belongs
+// The full path of a process's program; empty if it can't be read.
+std::wstring processPath(DWORD pid);
+
+// The full path of the program a window belongs
 // to, seeing through ApplicationFrameHost; empty if it can't be read.
 std::wstring windowProgramPath(HWND window);
 

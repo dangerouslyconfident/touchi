@@ -147,8 +147,10 @@ elseif(UNIX AND NOT APPLE)
 
   include(GNUInstallDirs)
   install(TARGETS touchi RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-  # udev only reads rules from /etc and /usr/lib, whatever the install prefix.
-  set(TOUCHI_UDEV_RULES_DIR "/etc/udev/rules.d" CACHE PATH "Where the udev rule goes")
+  # udev only reads rules from /etc and /usr/lib, whatever the install prefix,
+  # so a plain install puts it in /etc. Packages, which install to /usr, use
+  # lib/udev/rules.d: relative paths are under the prefix.
+  set(TOUCHI_UDEV_RULES_DIR "/etc/udev/rules.d" CACHE STRING "Where the udev rule goes")
   install(FILES packaging/linux/70-touchi.rules DESTINATION ${TOUCHI_UDEV_RULES_DIR})
   set(TOUCHI_BIN "${CMAKE_INSTALL_FULL_BINDIR}/touchi")
   configure_file(packaging/linux/touchi.service.in ${CMAKE_BINARY_DIR}/touchi.service @ONLY)
@@ -156,7 +158,7 @@ elseif(UNIX AND NOT APPLE)
   install(FILES README.md LICENSE DESTINATION ${CMAKE_INSTALL_DOCDIR})
 
   # ---- Packages: cpack -G "DEB;RPM;TGZ" in the build folder. Configure with
-  #   -DCMAKE_INSTALL_PREFIX=/usr -DTOUCHI_UDEV_RULES_DIR=/usr/lib/udev/rules.d
+  #   -DCMAKE_INSTALL_PREFIX=/usr -DTOUCHI_UDEV_RULES_DIR=lib/udev/rules.d
   # as the release workflow does, so the files land where packages put them.
   set(CPACK_PACKAGE_NAME touchi)
   set(CPACK_PACKAGE_VENDOR "${TOUCHI_PUBLISHER}")
@@ -170,6 +172,8 @@ elseif(UNIX AND NOT APPLE)
   set(CPACK_PACKAGING_INSTALL_PREFIX ${CMAKE_INSTALL_PREFIX})
   set(CPACK_STRIP_FILES ON)
   set(CPACK_PACKAGE_FILE_NAME touchi-${PROJECT_VERSION}-linux-x86_64)
+  # The .tar.gz holds usr/..., to unpack with: sudo tar -C / -xzf <file>
+  set(CPACK_INCLUDE_TOPLEVEL_DIRECTORY OFF)
   if(NOT CPACK_PACKAGE_CONTACT)
     set(CPACK_PACKAGE_CONTACT "touchi")
   endif()

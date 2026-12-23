@@ -133,8 +133,9 @@ constexpr int kGlideTickMs = 8;  // how often a gliding scroll moves
 void KeyActions::levelPresses(int presses) {
   if (presses == 0) return;
   const bool up = presses > 0;
-  const int code = action_ == Action::Volume ? (up ? KEY_VOLUMEUP : KEY_VOLUMEDOWN)
-                                             : (up ? KEY_BRIGHTNESSUP : KEY_BRIGHTNESSDOWN);
+  // App volume has no key of its own: it changes the system volume here.
+  const int code = action_ == Action::Brightness ? (up ? KEY_BRIGHTNESSUP : KEY_BRIGHTNESSDOWN)
+                                                 : (up ? KEY_VOLUMEUP : KEY_VOLUMEDOWN);
   keys_.press(code, std::abs(presses));
   sent_ += presses;
 }
@@ -231,6 +232,7 @@ void KeyActions::run(const ActionCommand& c, const EdgeSettings& edge) {
         case Action::Volume:
         case Action::Brightness:
         case Action::Scroll:
+        case Action::AppVolume:
           return;
       }
       keys_.press(combo, count);

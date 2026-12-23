@@ -9,7 +9,6 @@
 #include "win/theme.hpp"
 
 namespace touchi {
-namespace {
 
 std::wstring processPath(DWORD pid) {
   std::wstring path;
@@ -21,6 +20,8 @@ std::wstring processPath(DWORD pid) {
   CloseHandle(process);
   return path;
 }
+
+namespace {
 
 bool endsWithFile(const std::wstring& path, const wchar_t* file) {
   const size_t n = wcslen(file);

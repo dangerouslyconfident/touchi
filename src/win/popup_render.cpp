@@ -63,7 +63,9 @@ std::wstring levelText(double level) {
 }
 
 const wchar_t* unavailableText(Action a) {
-  return a == Action::Volume ? L"No audio output found" : L"Can't change this display";
+  if (a == Action::Volume) return L"No audio output found";
+  if (a == Action::AppVolume) return L"This app isn't playing sound";
+  return L"Can't change this display";
 }
 
 float radiusFor(PopupStyle style, float w, float h) {
@@ -204,6 +206,7 @@ wchar_t actionGlyph(Action a) {
     case Action::Scroll: return 0xE8CB;
     case Action::Desktops: return 0xE7C4;
     case Action::Apps: return 0xE8AB;
+    case Action::AppVolume: return 0xEC4F;
   }
   return L' ';
 }
@@ -214,6 +217,8 @@ wchar_t popupGlyph(const OsdInfo& info) {
     case Action::Volume:
       if (info.muted || info.level <= 0.001) return 0xE74F;
       return info.level < 0.34 ? 0xE993 : info.level < 0.67 ? 0xE994 : 0xE995;
+    case Action::AppVolume:
+      return info.muted || info.level <= 0.001 ? 0xE74F : 0xEC4F;
     case Action::Seek: return forward ? 0xEB9D : 0xEB9E;
     case Action::Tracks: return forward ? 0xE893 : 0xE892;
     case Action::Zoom: return forward ? 0xE8A3 : 0xE71F;

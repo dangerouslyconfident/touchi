@@ -712,6 +712,8 @@ void testNewActions() {
   CHECK(parseAction("Scroll", a) && a == Action::Scroll);
   CHECK(parseAction("desktops", a) && a == Action::Desktops);
   CHECK(parseAction("apps", a) && a == Action::Apps);
+  CHECK(parseAction("app_volume", a) && a == Action::AppVolume);
+  CHECK(isContinuous(Action::AppVolume) && !isStepped(Action::AppVolume));
   CHECK(isSmooth(Action::Scroll) && !isStepped(Action::Scroll) && !isContinuous(Action::Scroll));
   CHECK(isStepped(Action::Desktops) && isStepped(Action::Apps) && isStepped(Action::Keys));
   CHECK(!isStepped(Action::None) && !isStepped(Action::Volume));

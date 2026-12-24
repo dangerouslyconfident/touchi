@@ -218,7 +218,7 @@ The version comes from `project(touchi VERSION …)` in `CMakeLists.txt`. It's u
 ### Making a release
 
 1. Set the new version in `CMakeLists.txt` and commit.
-2. Tag the commit and push the tag: `git tag v0.3.0`, then `git push origin v0.3.0`.
+2. Tag the commit and push the tag: `git tag v0.4.0`, then `git push origin v0.4.0`.
 3. The GitHub Actions workflow in `.github/workflows/release.yml` builds everything and runs the unit tests. It tests the installer it built with `installer/test-installer.ps1`, which installs, upgrades while touchi runs, uninstalls, and checks each step. It also builds the Linux packages on Ubuntu 22.04 and runs the Linux end-to-end test.
 4. Only if all of that passes does it publish the release, with the installer, the portable zip, the Linux packages and `SHA256SUMS.txt`.
 
